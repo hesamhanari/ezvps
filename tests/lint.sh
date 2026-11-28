@@ -106,7 +106,12 @@ bad_inst_curl="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
     {
         line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-        if (line ~ /(^|[[:space:]($`";|&])(curl|wget)([[:space:];|&)]|$)/) {
+        # A presence check (command -v curl) and a package name (pkgs+=(curl))
+        # are not downloads; strip them before testing for an invocation.
+        check = line
+        gsub(/command -v (curl|wget)/, "", check)
+        gsub(/pkgs\+=\((curl|wget)\)/, "", check)
+        if (check ~ /(^|[[:space:]($`";|&])(curl|wget)([[:space:];|&)]|$)/) {
             if (fn != "fetch_ezvps()") print NR": "$0
         }
         if (fn != "") {

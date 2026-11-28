@@ -13,6 +13,10 @@
 #   temporary directory via fetch_ezvps, verifies syntax (bash -n) and reads
 #   EZVPS_VERSION as text (never executes the download), then installs.
 # - Installs the `ezvps` script to /usr/local/bin/ezvps.
+# - Installs the programs ezvps needs that a minimal image may not ship
+#   (git, curl, diffutils) with apt-get, without asking; ones already
+#   present are skipped. A failure only warns: ezvps still installs, and
+#   its modules offer the install again when they need the program.
 # - Safe to re-run: identical file => no-op; changed file => the existing
 #   one is backed up first, then replaced atomically.
 # - Never touches ezl2tp (command, config or state). It only reports whether
@@ -176,6 +180,28 @@ check_os() {
         die "$(os_unsupported_message "ezvps install")"
 }
 
+# Programs ezvps needs that a minimal Debian/Ubuntu image may not ship:
+# git (Check For Updates), curl (installer downloads) and cmp (diffutils;
+# Backup/Update compare files). Installed without asking; present ones are
+# skipped. Never fatal: ezvps itself still installs.
+install_dependencies() {
+    local pkgs=()
+    command -v git >/dev/null 2>&1 || pkgs+=(git)
+    command -v curl >/dev/null 2>&1 || pkgs+=(curl)
+    command -v cmp >/dev/null 2>&1 || pkgs+=(diffutils)
+    ((${#pkgs[@]} == 0)) && return 0
+    if ! command -v apt-get >/dev/null 2>&1; then
+        warn "apt-get not found; install ${pkgs[*]} manually for full ezvps function"
+        return 0
+    fi
+    info "Installing needed programs: ${pkgs[*]}..."
+    if ! apt-get update -q || ! apt-get install -y -q "${pkgs[@]}"; then
+        warn "could not install ${pkgs[*]}; ezvps modules will offer it when needed"
+        return 0
+    fi
+    return 0
+}
+
 fetch_ezvps() { # fetch_ezvps <dest-file>
     local dest="$1"
     if ! command -v curl >/dev/null 2>&1; then
@@ -337,6 +363,7 @@ report_ezl2tp() {
 main() {
     check_root
     check_os
+    install_dependencies
     if ((CURL_MODE)); then
         TMP_DIR="$(mktemp -d)" || die "cannot create temporary directory. Nothing was changed."
         trap cleanup EXIT

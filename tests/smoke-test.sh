@@ -6859,7 +6859,7 @@ check "check (installed script edited after the record, same commit): unknown, n
 check "check (edited script): never says 'Up to date'" not_contains "$OUT" "Up to date"
 bk_new
 run_bk "$BKBIN_NOGIT" "1\n0\n" update
-check "check without git: says git is needed and how to install it" contains "$OUT" "git is not installed (needed to fetch updates). Install: apt-get install git"
+check "check without git: says git is needed to fetch updates" contains "$OUT" "git is not installed; it is needed to fetch updates."
 check "check without git: nothing was changed" equals "$(bk_n)$(<"$D/log")" 0
 bk_new
 BK_EXTRA=(FAKE_GIT_FAIL=1)
@@ -7363,7 +7363,12 @@ install_curl_bad() {
         /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
         {
             line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-            if (line ~ /(^|[[:space:]($`";|&])(curl|wget)([[:space:];|&)]|$)/) {
+            # A presence check (command -v curl) and a package name
+            # (pkgs+=(curl)) are not downloads; strip them first.
+            check = line
+            gsub(/command -v (curl|wget)/, "", check)
+            gsub(/pkgs\+=\((curl|wget)\)/, "", check)
+            if (check ~ /(^|[[:space:]($`";|&])(curl|wget)([[:space:];|&)]|$)/) {
                 if (fn != "fetch_ezvps()") print NR": "$0
             }
             if (fn != "") {
@@ -7465,6 +7470,44 @@ OUT="$(PATH="$EMPTY_BIN:/usr/bin:/bin" EZVPS_BIN_DIR="$IBIN" EZVPS_BACKUP_DIR="$
 RC=$?
 check "install without ezl2tp exits 0" equals "$RC" 0
 check "install without ezl2tp says so" contains "$OUT" "ezl2tp not found"
+
+# Needed programs (git, curl, diffutils) are installed without asking when
+# missing; a failure only warns and ezvps still installs.
+IDEP="$WORK/inst-deps"
+IDEP_BOX="$IDEP/box"
+mkdir -p "$IDEP_BOX" "$IDEP/bin" "$IDEP/backup" "$IDEP/state"
+for c in bash cp mkdir mv rm mktemp date chmod cmp sha256sum dirname cat; do
+    ln -s "$(command -v "$c")" "$IDEP_BOX/$c"
+done
+cat >"$IDEP_BOX/apt-get" <<'EOF'
+#!/bin/sh
+echo "apt-get $*" >>"$FAKE_APT_LOG"
+[ "${FAKE_APT_FAIL:-0}" = "1" ] && exit 1
+for a in "$@"; do
+    case "$a" in
+        git|curl) printf '#!/bin/sh\nexit 0\n' >"$(dirname "$0")/$a"; chmod +x "$(dirname "$0")/$a" ;;
+    esac
+done
+exit 0
+EOF
+chmod +x "$IDEP_BOX/apt-get"
+export FAKE_APT_LOG="$IDEP/apt.log"
+: >"$FAKE_APT_LOG"
+OUT="$(PATH="$IDEP_BOX" FAKE_APT_FAIL=0 EZVPS_SOURCE="$EZVPS" EZVPS_BIN_DIR="$IDEP/bin" EZVPS_BACKUP_DIR="$IDEP/backup" EZVPS_STATE_DIR="$IDEP/state" "$BASH_BIN" "$INSTALL" 2>&1)"
+RC=$?
+check "deps: missing git/curl are installed without asking" contains "$(<"$FAKE_APT_LOG")" "apt-get install -y -q git curl"
+check "deps: says what it installs" contains "$OUT" "Installing needed programs: git curl"
+check "deps: install still exits 0" equals "$RC" 0
+check "deps: ezvps is installed" test -x "$IDEP/bin/ezvps"
+apt_lines_before="$(grep -c 'apt-get install' "$FAKE_APT_LOG")"
+OUT="$(PATH="$IDEP_BOX" FAKE_APT_FAIL=0 EZVPS_SOURCE="$EZVPS" EZVPS_BIN_DIR="$IDEP/bin" EZVPS_BACKUP_DIR="$IDEP/backup" EZVPS_STATE_DIR="$IDEP/state" "$BASH_BIN" "$INSTALL" 2>&1)"
+check "deps: re-run installs nothing again" equals "$(grep -c 'apt-get install' "$FAKE_APT_LOG")" "$apt_lines_before"
+rm -f "$IDEP_BOX/git" "$IDEP_BOX/curl"
+OUT="$(PATH="$IDEP_BOX" FAKE_APT_FAIL=1 EZVPS_SOURCE="$EZVPS" EZVPS_BIN_DIR="$IDEP/bin" EZVPS_BACKUP_DIR="$IDEP/backup" EZVPS_STATE_DIR="$IDEP/state" "$BASH_BIN" "$INSTALL" 2>&1)"
+RC=$?
+check "deps: a failed apt only warns" contains "$OUT" "could not install git curl"
+check "deps: ezvps still installed when apt fails" test "$RC" -eq 0 -a -x "$IDEP/bin/ezvps"
+unset FAKE_APT_LOG
 
 # A broken source must be refused and must not replace the installed file.
 BROKEN="$WORK/broken-ezvps"

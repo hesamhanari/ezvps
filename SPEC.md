@@ -1822,8 +1822,9 @@ Unless it is up to date, Check then offers the already-fetched candidate right a
 it runs the Update ezvps steps 3-9 below, including the `Update?` question (default no, EOF is no).
 Declining changes nothing.
 
-Refusals, all with nothing changed: not root / unsupported system, `git` missing (the message says why git
-is required and to install it with apt; ezvps does not install it), an unaccepted address, a failed fetch
+Refusals, all with nothing changed: not root / unsupported system, `git` missing and its install declined
+(ezvps offers `Install git with apt-get now?`, like curl elsewhere; never installs without a yes), an
+unaccepted address, a failed fetch
 (address or access wrong), a `main` without an `ezvps` script.
 
 #### 2) Update ezvps
@@ -1899,6 +1900,12 @@ Menu item 12 (module key `uninstall`, `module_uninstall`). It has no submenu: it
 * Safe to re-run: identical file => "already up to date", no backup. Changed
   file => old copy saved to `/var/backups/ezvps/ezvps.<timestamp>.<pid>`,
   then atomic replace (temp file + `mv`).
+* **Installs the programs ezvps needs** that a minimal image may not ship —
+  `git` (Check For Updates), `curl` (installer downloads), `diffutils`
+  (`cmp`, Backup/Update) — with `apt-get`, without asking, right after the
+  OS check. Programs already present are skipped, so re-runs are no-ops.
+  A failure only warns: ezvps itself still installs, and its modules offer
+  the install again when they need the program (`ensure_cmd`).
 * Never touches ezl2tp (command, config, state); only reports whether it is
   found.
 * **Records what it installed** in `/var/lib/ezvps/install.state` (dir 700, file 600): `version`,
