@@ -257,14 +257,18 @@ module runs on all five supported systems (section 1.1), **except L2TP, which is
 * If `ezl2tp` exists on `PATH`: print `Launching ezl2tp...`, run it as a
   child process (not `exec`), then print `Returned to ezvps.` and go back to
   the menu. A non-zero exit from ezl2tp is reported but never fails ezvps.
-* If it does not exist: print clear instructions to install ezl2tp from its
-  **private** repository using `git clone` with the user's own
-  authentication (GitHub CLI login, SSH/deploy key, or HTTPS with a token
-  typed at git's prompt), then return to the menu. Placeholders such as
-  `<owner>` are used; nothing real is hardcoded.
-* ezvps does **not** download the private easyl2tp repo anonymously (no
-  `curl`/`wget` of raw URLs), and does **not** copy or reimplement the
-  ezl2tp installer. ezl2tp stays a separate product with its own installer.
+* If it does not exist: print `easyl2tp is not installed.` and ask
+  `Install it now?` (default no, EOF is no). Declining changes nothing.
+  On yes, ezvps downloads easyl2tp's own `install.sh` (public repo
+  `hesamhanari/easyl2tp`) at a **pinned commit** into a temp file, verifies
+  its **pinned SHA-256** and `bash -n`, and only then runs it. The installer
+  installs its own dependencies and the `ezl2tp` panel; ezvps then checks
+  that `ezl2tp` exists and launches it. A download failure, a hash mismatch
+  or a non-zero installer exit is reported and nothing is launched.
+* ezvps does **not** copy or reimplement the ezl2tp installer. ezl2tp stays
+  a separate product with its own installer; ezvps only fetches and runs it
+  (pinned, verified, never piped into a shell). To bump the pin, change
+  `L2TP_PINNED_COMMIT` and `L2TP_INSTALLER_SHA256` together.
 
 ### 6.2 3x-ui (PR 2, done)
 

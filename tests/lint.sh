@@ -56,8 +56,9 @@ done
 # 3. Download rules.
 #    - ezvps may call curl only from the 3x-ui download/probe functions
 #      (xui_fetch_installer, xui_probe), the Nginx signing-key download
-#      (ngx_fetch_key), the pinned acme.sh download (acme_fetch_script) and the
-#      pinned Backpack installer and Lazyports release download (lc_fetch_installer); never
+#      (ngx_fetch_key), the pinned acme.sh download (acme_fetch_script), the
+#      pinned Backpack installer and Lazyports release download (lc_fetch_installer)
+#      and the pinned easyl2tp installer download (l2tp_fetch_installer); never
 #      from L2TP or anywhere else.
 #    - git may touch the network only in lc_fetch_source (the pinned ctunnel commit) and
 #      upd_fetch_latest (main of the user's private ezvps repository, with the user's own
@@ -72,13 +73,13 @@ bad_curl="$(awk '
         line=$0; sub(/(^|[[:space:]])#.*/, "", line)
         o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
         if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[[:space:]($`])(curl|wget)[[:space:]]+-/) {
-            if (fn != "xui_fetch_installer()" && fn != "xui_probe()" && fn != "ngx_fetch_key()" && fn != "acme_fetch_script()" && fn != "lc_fetch_installer()") print NR": "$0
+            if (fn != "xui_fetch_installer()" && fn != "xui_probe()" && fn != "ngx_fetch_key()" && fn != "acme_fetch_script()" && fn != "lc_fetch_installer()" && fn != "l2tp_fetch_installer()") print NR": "$0
         }
         depth += o - c
         if (depth <= 0) { fn=""; depth=0 }
     }' ezvps)"
 if [[ -n "$bad_curl" ]]; then
-    bad "ezvps: curl/wget outside xui_fetch_installer/xui_probe/ngx_fetch_key/acme_fetch_script/lc_fetch_installer:"
+    bad "ezvps: curl/wget outside xui_fetch_installer/xui_probe/ngx_fetch_key/acme_fetch_script/lc_fetch_installer/l2tp_fetch_installer:"
     printf '%s\n' "$bad_curl" >&2
 fi
 bad_git="$(awk '

@@ -8,7 +8,9 @@
 # registry before it is built prints a clean "not implemented yet" message and
 # returns without failing (module_not_implemented).
 #
-# Menu, L2TP and the rest of the script use bash builtins only. The 3x-ui
+# Menu, the L2TP launcher and the rest of the script use bash builtins only;
+# installing easyl2tp from the L2TP module needs coreutils, curl and sha256sum.
+# The 3x-ui
 # module also needs coreutils, systemctl and curl, the Nginx module needs
 # coreutils, systemctl, apt-get and nginx itself, and the Certificates module
 # needs nginx, systemctl, curl and sha256sum (acme.sh install only) and openssl
@@ -512,9 +514,11 @@ NGX_KEY_TMP=""
 ACME_TMP_DIR=""
 LC_TMP_DIR=""
 UPD_TMP=""
+L2TP_TMP_DIR=""
 
 cleanup_all_tmp() {
     tui_cursor_show
+    [[ -n "${L2TP_TMP_DIR:-}" && -d "$L2TP_TMP_DIR" ]] && rm -rf -- "$L2TP_TMP_DIR"
     [[ -n "${XUI_TMP_DIR:-}" && -d "$XUI_TMP_DIR" ]] && rm -rf -- "$XUI_TMP_DIR"
     [[ -n "${NGX_KEY_TMP:-}" && -d "$NGX_KEY_TMP" ]] && rm -rf -- "$NGX_KEY_TMP"
     [[ -n "${ACME_TMP_DIR:-}" && -d "$ACME_TMP_DIR" ]] && rm -rf -- "$ACME_TMP_DIR"
@@ -567,31 +571,91 @@ module_not_implemented() {
     return 0
 }
 
-print_ezl2tp_install_help() {
-    info '
-ezl2tp is not installed on this server.
+# easyl2tp (public): ezvps downloads its install.sh at a pinned commit into a
+# temp file, verifies the hash, and only then runs it. The installer installs
+# its own dependencies (strongswan, xl2tpd, ppp, ...) and the ezl2tp panel.
+# To bump the pin: change L2TP_PINNED_COMMIT and L2TP_INSTALLER_SHA256
+# together (sha256 of the install.sh served at that commit) and update
+# SPEC.md 6.1.
+L2TP_UPSTREAM="hesamhanari/easyl2tp"
+L2TP_PINNED_COMMIT="1d72fe1e1dfa46f3de0ab64b88cfccb4b90c5bd2"
+L2TP_INSTALLER_URL="https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh"
+L2TP_INSTALLER_SHA256="7ac6755a5b787464a66cc3089ab838608cf7f511983d271be2c8f05e850da525"
 
-ezvps does not install it for you: the easyl2tp repository is private, so
-it cannot be downloaded anonymously. Install it from a git clone that uses
-your own authentication, then run its installer:
+l2tp_cleanup_tmp() {
+    [[ -n "$L2TP_TMP_DIR" && -d "$L2TP_TMP_DIR" ]] && rm -rf -- "$L2TP_TMP_DIR"
+    L2TP_TMP_DIR=""
+    return 0
+}
 
-  Option A - GitHub CLI (interactive login, no token on the command line):
-    gh auth login
-    gh repo clone <owner>/easyl2tp
-    cd easyl2tp
+l2tp_fetch_installer() {
+    local actual
+    L2TP_TMP_DIR="$(mktemp -d)" || {
+        err "Cannot create a temporary directory."
+        return 1
+    }
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 \
+        -o "${L2TP_TMP_DIR}/install.sh" "$L2TP_INSTALLER_URL"; then
+        err "Download failed: ${L2TP_INSTALLER_URL}"
+        l2tp_cleanup_tmp
+        return 1
+    fi
+    actual="$(sha256sum "${L2TP_TMP_DIR}/install.sh")" || {
+        err "sha256sum failed."
+        l2tp_cleanup_tmp
+        return 1
+    }
+    actual="${actual%% *}"
+    if [[ "$actual" != "$L2TP_INSTALLER_SHA256" ]]; then
+        err "SHA-256 mismatch for the downloaded installer; refusing to run it."
+        err "  expected: ${L2TP_INSTALLER_SHA256}"
+        err "  got:      ${actual}"
+        l2tp_cleanup_tmp
+        return 1
+    fi
+    if ! bash -n "${L2TP_TMP_DIR}/install.sh" 2>/dev/null; then
+        err "Downloaded installer fails the syntax check; refusing to run it."
+        l2tp_cleanup_tmp
+        return 1
+    fi
+    info "Downloaded installer matches the pinned sha256."
+    return 0
+}
 
-  Option B - SSH key or deploy key that has read access to the repo:
-    git clone git@github.com:<owner>/easyl2tp.git
-    cd easyl2tp
+# Install easyl2tp with its own installer (it installs its dependencies).
+# Returns 0 only when the ezl2tp command exists afterwards.
+l2tp_install() {
+    local rc
+    ensure_curl "download the easyl2tp installer" || return 1
+    require_cmds sha256sum || return 1
+    l2tp_fetch_installer || return 1
+    info "Running the easyl2tp installer..."
+    bash "${L2TP_TMP_DIR}/install.sh"
+    rc=$?
+    l2tp_cleanup_tmp
+    if ((rc != 0)); then
+        err "easyl2tp installer exited with status ${rc}."
+        return 1
+    fi
+    if ! command -v ezl2tp >/dev/null 2>&1; then
+        err "Installer finished but ezl2tp was not found."
+        return 1
+    fi
+    info "easyl2tp installed."
+    return 0
+}
 
-  Option C - HTTPS with a personal access token (git prompts for it; paste
-  the token at the password prompt, never put it in the command line):
-    git clone https://github.com/<owner>/easyl2tp.git
-    cd easyl2tp
-
-Then follow the install steps in the README of that repository. When the
-ezl2tp command exists, choose L2TP in ezvps again.
-'
+l2tp_launch() {
+    local rc
+    info ""
+    info "Launching ezl2tp..."
+    ezl2tp
+    rc=$?
+    info ""
+    if ((rc != 0)); then
+        warn "ezl2tp exited with status ${rc}."
+    fi
+    info "Returned to ezvps."
 }
 
 # Systems ezl2tp itself supports ("<id> <version> <codename>"). This is the only
@@ -608,7 +672,6 @@ l2tp_supported() { # l2tp_supported <id> <version> <codename>
 }
 
 module_l2tp() {
-    local rc
     # L2TP is gated by ezl2tp's own requirements, not by ezvps's (SPEC 1.1, 6.1).
     # ezl2tp currently supports Debian 13 only. Every other system ezvps runs on
     # (Debian 12, all supported Ubuntu releases) gets a message, nothing is
@@ -622,17 +685,13 @@ module_l2tp() {
         return 0
     fi
     if command -v ezl2tp >/dev/null 2>&1; then
-        info ""
-        info "Launching ezl2tp..."
-        ezl2tp
-        rc=$?
-        info ""
-        if ((rc != 0)); then
-            warn "ezl2tp exited with status ${rc}."
-        fi
-        info "Returned to ezvps."
+        l2tp_launch
     else
-        print_ezl2tp_install_help
+        info ""
+        info "easyl2tp is not installed."
+        if ask_yes_no "Install it now?"; then
+            l2tp_install && l2tp_launch
+        fi
     fi
     return 0
 }

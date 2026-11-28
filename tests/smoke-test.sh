@@ -151,17 +151,68 @@ check "ezvps still exits 0" equals "$RC" 0
 
 echo "== L2TP: ezl2tp missing"
 run_ezvps "$EMPTY_BIN" "1\n\n0\n"
-check "says ezl2tp is not installed" contains "$OUT" "ezl2tp is not installed"
-check "gives git clone instructions" contains "$OUT" "git clone"
-check "explains the repo is private" contains "$OUT" "private"
-check "no raw-download hint" not_contains "$OUT" "raw.githubusercontent"
-check "no curl/wget hint" not_contains "$OUT" "curl"
+check "says easyl2tp is not installed" contains "$OUT" "easyl2tp is not installed"
+check "no long instructions any more" not_contains "$OUT" "git clone"
+check "declining downloads nothing" not_contains "$OUT" "Downloading"
 check "does not claim to have launched ezl2tp" not_contains "$OUT" "Launching ezl2tp"
-check "menu is shown again after the help" at_least_menus "$OUT" 2
+check "menu is shown again after declining" at_least_menus "$OUT" 2
 check "exit status 0" equals "$RC" 0
 run_ezvps "$EMPTY_BIN" "" l2tp
-check "'ezvps l2tp' without ezl2tp gives instructions" contains "$OUT" "git clone"
+check "'ezvps l2tp' without ezl2tp says so" contains "$OUT" "easyl2tp is not installed"
 check "'ezvps l2tp' without ezl2tp exits 0" equals "$RC" 0
+
+echo "== L2TP: install easyl2tp (fake curl/installer, no network)"
+L2TP_PINNED_SHA="$(grep -oE '^L2TP_INSTALLER_SHA256="[0-9a-f]{64}"' "$EZVPS" | cut -d'"' -f2)"
+check "easyl2tp installer sha256 is pinned" test "${#L2TP_PINNED_SHA}" -eq 64
+L2TP_BIN="$WORK/l2tp-bin"
+mkdir -p "$L2TP_BIN"
+for c in bash mktemp rm cp chmod; do ln -s "$(command -v "$c")" "$L2TP_BIN/$c"; done
+cat >"$L2TP_BIN/curl" <<'EOF'
+#!/bin/sh
+out="" prev=""
+for a in "$@"; do
+    [ "$prev" = "-o" ] && out="$a"
+    prev="$a"
+done
+echo "curl $*" >>"$FAKE_LOG"
+[ "${FAKE_DOWNLOAD_FAIL:-0}" = "1" ] && exit 22
+cp "$FAKE_L2TP_INSTALLER" "$out"
+EOF
+cat >"$L2TP_BIN/sha256sum" <<'EOF'
+#!/bin/sh
+printf '%s  %s\n' "$FAKE_SHA" "$1"
+EOF
+cat >"$WORK/fake-easyl2tp-installer.sh" <<'EOF'
+#!/bin/sh
+echo "FAKE-EASYL2TP-INSTALLER-RAN"
+[ "${FAKE_INSTALLER_FAIL:-0}" = "1" ] && exit 1
+printf '#!/bin/sh\necho "FAKE-EZL2TP-RAN"\nexit 0\n' >"$FAKE_L2TP_BIN/ezl2tp"
+chmod +x "$FAKE_L2TP_BIN/ezl2tp"
+EOF
+chmod +x "$L2TP_BIN/curl" "$L2TP_BIN/sha256sum"
+export FAKE_L2TP_BIN="$L2TP_BIN" FAKE_L2TP_INSTALLER="$WORK/fake-easyl2tp-installer.sh" FAKE_LOG="$WORK/l2tp-fake.log"
+
+: >"$FAKE_LOG"
+export FAKE_SHA="$L2TP_PINNED_SHA" FAKE_DOWNLOAD_FAIL=0 FAKE_INSTALLER_FAIL=0
+run_ezvps "$L2TP_BIN" "1\ny\n\n0\n"
+check "install: the installer ran" contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
+check "install: ezl2tp launches right after" contains "$OUT" "FAKE-EZL2TP-RAN"
+check "install: fetched the pinned easyl2tp installer" contains "$(<"$FAKE_LOG")" "raw.githubusercontent.com/hesamhanari/easyl2tp/"
+check "install: exits 0" equals "$RC" 0
+
+rm -f "$L2TP_BIN/ezl2tp"
+: >"$FAKE_LOG"
+export FAKE_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+run_ezvps "$L2TP_BIN" "1\ny\n0\n"
+check "install (sha mismatch): refused" contains "$OUT" "SHA-256 mismatch"
+check "install (sha mismatch): installer never ran" not_contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
+check "install (sha mismatch): ezl2tp not launched" not_contains "$OUT" "FAKE-EZL2TP-RAN"
+
+export FAKE_SHA="$L2TP_PINNED_SHA" FAKE_DOWNLOAD_FAIL=1
+run_ezvps "$L2TP_BIN" "1\ny\n0\n"
+check "install (download fails): reported" contains "$OUT" "Download failed"
+check "install (download fails): installer never ran" not_contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
+unset FAKE_SHA FAKE_DOWNLOAD_FAIL FAKE_INSTALLER_FAIL FAKE_L2TP_BIN FAKE_L2TP_INSTALLER FAKE_LOG
 
 echo "== every menu item is implemented"
 # The panel is complete (PR 12): no menu key dispatches to module_not_implemented any more. The shared
@@ -2967,7 +3018,7 @@ run_os "$OSD/debian13" "$STUB_BIN" "1\n\n0\n"
 check "L2TP on Debian 13: ezl2tp is launched" contains "$OUT" "FAKE-EZL2TP-RAN"
 check "L2TP on Debian 13: no Debian-only message" not_contains "$OUT" "Debian 13 only"
 run_os "$OSD/debian13" "$EMPTY_BIN" "1\n\n0\n"
-check "L2TP on Debian 13 without ezl2tp: git clone help as before" contains "$OUT" "git clone"
+check "L2TP on Debian 13 without ezl2tp: install offer as before" contains "$OUT" "easyl2tp is not installed"
 # Every other supported system: a message, nothing launched, nothing installed, back to the menu.
 for c in "debian12:Debian 12:bookworm" "ubuntu2204:Ubuntu 22.04:jammy" "ubuntu2404:Ubuntu 24.04:noble" "ubuntu2604:Ubuntu 26.04:resolute"; do
     IFS=: read -r f pretty cn <<<"$c"
@@ -7300,6 +7351,8 @@ only_pinned_urls() {
             'https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5}' | 'https://host/owner/repo,') ;;
             # Check For Updates: rewriting a recorded raw file URL to the git address (the match pattern and the result; git does the fetching)
             'https://raw\.githubusercontent\.com/([A-Za-z0-9._-]+' | 'https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}.git') ;;
+            # L2TP module: the pinned easyl2tp installer
+            'https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh') ;;
             *) echo "unexpected URL: $u" >&2; bad=1 ;;
         esac
     done < <(grep -vE '^[[:space:]]*#' "$1" | grep -oE "https?://[^\"' )]+")
@@ -7320,7 +7373,7 @@ install_curl_bad() {
             }
         }' "$1"
 }
-check "curl is invoked only by the 3x-ui download/probe functions, the nginx.org key download, the pinned acme.sh download and the pinned Backpack installer / Lazyports release download" equals "$(curl_functions "$EZVPS")" "acme_fetch_script() lc_fetch_installer() ngx_fetch_key() xui_fetch_installer() xui_probe() "
+check "curl is invoked only by the 3x-ui download/probe functions, the nginx.org key download, the pinned acme.sh download, the pinned Backpack installer / Lazyports release download and the pinned easyl2tp installer download" equals "$(curl_functions "$EZVPS")" "acme_fetch_script() l2tp_fetch_installer() lc_fetch_installer() ngx_fetch_key() xui_fetch_installer() xui_probe() "
 check "ezvps never pipes a download into a shell" no_pipe_to_shell "$EZVPS"
 check "ezvps only knows the pinned upstream URL" only_pinned_urls "$EZVPS"
 check "ezvps has no URL for the private easyl2tp repo" not_contains "$(<"$EZVPS")" "raw.githubusercontent.com/<owner>"
