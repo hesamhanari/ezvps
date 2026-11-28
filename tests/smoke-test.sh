@@ -6859,7 +6859,7 @@ check "check (installed script edited after the record, same commit): unknown, n
 check "check (edited script): never says 'Up to date'" not_contains "$OUT" "Up to date"
 bk_new
 run_bk "$BKBIN_NOGIT" "1\n0\n" update
-check "check without git: says git is needed and how to install it" contains "$OUT" "git is not installed (needed to fetch updates). Install: apt-get install git"
+check "check without git: says git is needed to fetch updates" contains "$OUT" "git is not installed; it is needed to fetch updates."
 check "check without git: nothing was changed" equals "$(bk_n)$(<"$D/log")" 0
 bk_new
 BK_EXTRA=(FAKE_GIT_FAIL=1)
