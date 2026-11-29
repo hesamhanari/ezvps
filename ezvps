@@ -1047,7 +1047,7 @@ ensure_cmd() {
         info "Cancelled. Nothing was changed."
         return 1
     }
-    apt-get update -q && apt-get install -y -q "$pkg"
+    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$pkg"
     if ! have_cmd "$cmd"; then
         err "${cmd} is still not available; cannot continue."
         return 1
@@ -1751,8 +1751,21 @@ ngx_reload() {
 
 # backup_file <src> <label>: copy to /var/backups/ezvps/<label>.<timestamp>.<pid>
 # (dir mode 700). Sets BACKUP_FILE_PATH. Non-zero (and a message) on failure.
+# backup_unique_dest <base>: prints <base>, or <base>-02, -03, ... the first
+# name that does not exist yet, so two backups in the same second (same PID)
+# never clobber each other. Fails after -99.
+backup_unique_dest() {
+    local dest="$1" n=1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+        n=$((n + 1))
+        ((n > 99)) && return 1
+        printf -v dest '%s-%02d' "$1" "$n"
+    done
+    printf '%s' "$dest"
+}
+
 backup_file() {
-    local base stamp dest n=1
+    local base stamp dest
     BACKUP_FILE_PATH=""
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE"; }; then
         err "Cannot create backup directory ${NGX_BACKUP_BASE}; aborting before any change."
@@ -1760,15 +1773,10 @@ backup_file() {
     fi
     stamp="$(date +%Y%m%d-%H%M%S)"
     base="${NGX_BACKUP_BASE}/${2}.${stamp}.$$"
-    dest="$base"
-    while [[ -e "$dest" || -L "$dest" ]]; do
-        n=$((n + 1))
-        if ((n > 99)); then
-            err "Too many backups in the same second for ${2}; aborting before any change."
-            return 1
-        fi
-        printf -v dest '%s-%02d' "$base" "$n"
-    done
+    dest="$(backup_unique_dest "$base")" || {
+        err "Too many backups in the same second for ${2}; aborting before any change."
+        return 1
+    }
     if [[ -d "$1" && ! -L "$1" ]]; then
         if ! { mkdir -m 700 -- "$dest" && cp -a -- "$1/." "$dest/"; }; then
             rm -rf -- "$dest" 2>/dev/null
@@ -3537,7 +3545,10 @@ cert_backup_crontab() {
     have_cmd crontab || return 0
     out="$(crontab -l 2>/dev/null)" || out=""
     [[ -n "$out" ]] || return 0
-    dest="${NGX_BACKUP_BASE}/crontab-root.$(date +%Y%m%d-%H%M%S).$$"
+    dest="$(backup_unique_dest "${NGX_BACKUP_BASE}/crontab-root.$(date +%Y%m%d-%H%M%S).$$")" || {
+        err "Backup of the current crontab failed; aborting before any change."
+        return 1
+    }
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE" && printf '%s\n' "$out" >"$dest" && chmod 600 "$dest"; }; then
         err "Backup of the current crontab to ${dest} failed; aborting before any change."
         return 1
@@ -4280,7 +4291,7 @@ lc_ensure_build_tools() {
         info "Cancelled. Nothing was changed."
         return 1
     }
-    apt-get update -q && apt-get install -y -q git make gcc libssl-dev zlib1g-dev
+    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q git make gcc libssl-dev zlib1g-dev
     for c in git make gcc; do
         if ! have_cmd "$c"; then
             err "${c} is still not available; cannot continue."
@@ -5028,7 +5039,7 @@ usr_ensure_sudo_group() {
     usr_group_get sudo && return 0
     warn "There is no 'sudo' group: the sudo package is not installed on this system."
     if have_cmd apt-get && ask_yes_no "Install the sudo package with apt-get now?"; then
-        apt-get update -q && apt-get install -y -q sudo
+        apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q sudo
     fi
     usr_group_get sudo
 }
@@ -5442,13 +5453,29 @@ ssh_current_session_note() {
     fi
 }
 
-# ssh_users_with_keys: logins whose authorized_keys file exists and is not empty.
+# ssh_users_with_keys: logins that could actually log in with a key: a login
+# shell and an authorized_keys holding at least one real key line (comments
+# and blanks do not count). Root counts only when sshd permits root key
+# login (PermitRootLogin is not "no"); when the effective config cannot be
+# read, root is not counted, so the lockout warning stays.
 ssh_users_with_keys() {
-    local n _pw uid _gid _g home shell c=0
+    local n _pw uid _gid _g home shell c=0 l root_ok=0
+    if ssh_eff_load && [[ "$(ssh_eff_get permitrootlogin)" != "no" ]]; then
+        root_ok=1
+    fi
     while IFS=: read -r n _pw uid _gid _g home shell; do
         [[ -z "$n" || "$n" == \#* || -z "$home" ]] && continue
+        [[ "$uid" == "0" && "$root_ok" == "0" ]] && continue
         usr_login_shell "$shell" || continue
-        [[ -s "$home/.ssh/authorized_keys" ]] && c=$((c + 1))
+        [[ -f "$home/.ssh/authorized_keys" ]] || continue
+        while IFS= read -r l || [[ -n "$l" ]]; do
+            case "$l" in
+                "ssh-"* | "ecdsa-"* | "sk-"* | *" ssh-"* | *" ecdsa-"* | *" sk-"*)
+                    c=$((c + 1))
+                    break
+                    ;;
+            esac
+        done <"$home/.ssh/authorized_keys"
     done <"$USR_PASSWD_FILE"
     printf '%s' "$c"
 }
@@ -6286,16 +6313,21 @@ fw_firewalld_add() { # fw_firewalld_add <port> <proto>  (zone: FW_ADD_GROUP)
 
 # fw_nft_fields <rule text>: fills FW_P_*
 fw_nft_fields() {
-    local body="$1" toks tok ptxt re_port re_src re_icmp
+    local body="$1" toks tok ptxt re_port re_port_eq re_src re_src_eq re_icmp
     FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
     re_port='(tcp|udp|sctp|dccp) dport (\{[^}]*\}|[^ ]+)'
+    re_port_eq='(tcp|udp|sctp|dccp) dport == (\{[^}]*\}|[^ ]+)'
     re_src='(ip|ip6) saddr (\{[^}]*\}|[^ ]+)'
+    re_src_eq='(ip|ip6) saddr == (\{[^}]*\}|[^ ]+)'
     re_icmp='(^| )(icmp|icmpv6) '
     read -ra toks <<<"$body"
     for tok in "${toks[@]}"; do
         case "$tok" in accept | drop | reject | queue | return | continue | jump | goto) FW_P_ACTION="$tok" ;; esac
     done
-    if [[ "$body" =~ $re_port ]]; then
+    # An explicit "==" names the port in the next token. A relational
+    # operator (!=, <, >, ...) is not a positive cover: the rule matches
+    # everything except the named value, so no port is recorded.
+    if [[ "$body" =~ $re_port_eq ]]; then
         FW_P_PROTO="${BASH_REMATCH[1]}"
         ptxt="${BASH_REMATCH[2]}"
         ptxt="${ptxt#\{}"
@@ -6303,14 +6335,37 @@ fw_nft_fields() {
         ptxt="${ptxt//[[:space:]]/}"
         FW_P_PORT="$ptxt"
         [[ "$ptxt" =~ ^[0-9][0-9,-]*$ ]] && FW_P_COVER="${ptxt//-/:}/${FW_P_PROTO}"
+    elif [[ "$body" =~ $re_port ]]; then
+        FW_P_PROTO="${BASH_REMATCH[1]}"
+        ptxt="${BASH_REMATCH[2]}"
+        case "$ptxt" in
+            "!=" | "<" | ">" | "<=" | ">=") ;;
+            *)
+                ptxt="${ptxt#\{}"
+                ptxt="${ptxt%\}}"
+                ptxt="${ptxt//[[:space:]]/}"
+                FW_P_PORT="$ptxt"
+                [[ "$ptxt" =~ ^[0-9][0-9,-]*$ ]] && FW_P_COVER="${ptxt//-/:}/${FW_P_PROTO}"
+                ;;
+        esac
     elif [[ "$body" =~ $re_icmp ]]; then
         FW_P_PROTO="${BASH_REMATCH[2]}"
     fi
-    if [[ "$body" =~ $re_src ]]; then
+    if [[ "$body" =~ $re_src_eq ]]; then
         ptxt="${BASH_REMATCH[2]}"
         ptxt="${ptxt#\{}"
         ptxt="${ptxt%\}}"
         FW_P_SRC="${ptxt//[[:space:]]/}"
+    elif [[ "$body" =~ $re_src ]]; then
+        ptxt="${BASH_REMATCH[2]}"
+        case "$ptxt" in
+            "!=" | "<" | ">" | "<=" | ">=") ;;
+            *)
+                ptxt="${ptxt#\{}"
+                ptxt="${ptxt%\}}"
+                FW_P_SRC="${ptxt//[[:space:]]/}"
+                ;;
+        esac
     fi
     return 0
 }
@@ -6434,13 +6489,15 @@ fw_iptables_load() {
             "-A INPUT "*)
                 n=$((n + 1))
                 FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
-                [[ "$l" =~ $re_p ]] && FW_P_PROTO="${BASH_REMATCH[1]}"
-                if [[ "$l" =~ $re_dport ]]; then
+                # Negated matches (! -p, ! --dport, ! -s) are not positive
+                # covers: the rule matches everything EXCEPT the named value.
+                [[ "$l" =~ $re_p && "$l" != *"! -p "* ]] && FW_P_PROTO="${BASH_REMATCH[1]}"
+                if [[ "$l" =~ $re_dport && "$l" != *"! --dport"* ]]; then
                     FW_P_PORT="${BASH_REMATCH[1]}"
                     FW_P_COVER="${FW_P_PORT}"
                     [[ "$FW_P_PROTO" == tcp || "$FW_P_PROTO" == udp ]] && FW_P_COVER="${FW_P_PORT}/${FW_P_PROTO}"
                 fi
-                [[ "$l" =~ $re_s ]] && FW_P_SRC="${BASH_REMATCH[1]}"
+                [[ "$l" =~ $re_s && "$l" != *"! -s "* ]] && FW_P_SRC="${BASH_REMATCH[1]}"
                 if [[ "$l" =~ $re_j ]]; then
                     t="${BASH_REMATCH[1]}"
                     case "$t" in ACCEPT | DROP | REJECT | RETURN) FW_P_ACTION="${t,,}" ;; *) FW_P_ACTION="$t" ;; esac
@@ -6702,7 +6759,10 @@ fw_change_preflight() {
 # A text copy of the rule listing the backend reported, for reference before a change.
 fw_backup_rules() {
     local dest
-    dest="${NGX_BACKUP_BASE}/firewall-${FW_BACKEND}.$(date +%Y%m%d-%H%M%S).$$"
+    dest="$(backup_unique_dest "${NGX_BACKUP_BASE}/firewall-${FW_BACKEND}.$(date +%Y%m%d-%H%M%S).$$")" || {
+        err "Could not save the current rules; stopping before any change."
+        return 1
+    }
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE" && printf '%s\n' "$FW_RULES_TEXT" >"$dest" && chmod 600 "$dest"; }; then
         err "Could not save the current rules to ${dest}; stopping before any change."
         return 1

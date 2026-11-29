@@ -195,7 +195,7 @@ install_dependencies() {
         return 0
     fi
     info "Installing needed programs: ${pkgs[*]}..."
-    if ! apt-get update -q || ! apt-get install -y -q "${pkgs[@]}"; then
+    if ! apt-get update -q || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"; then
         warn "could not install ${pkgs[*]}; ezvps modules will offer it when needed"
         return 0
     fi
@@ -209,7 +209,7 @@ fetch_ezvps() { # fetch_ezvps <dest-file>
         return 1
     fi
     info "Downloading ${EZVPS_RAW_URL}..."
-    if ! curl -fsSL -o "$dest" "$EZVPS_RAW_URL"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 -o "$dest" "$EZVPS_RAW_URL"; then
         err "failed to download ${EZVPS_RAW_URL}. Nothing was changed."
         return 1
     fi
