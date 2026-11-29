@@ -116,6 +116,25 @@ check("Up wraps to Exit and exits", b"\x1b[?25h" in out)
 out = run(40, [b"2", b"q"])
 check("q backs out of a submenu", "Press Enter to return to the menu" in strip_ansi(out))
 
+# 8b. F5 / Ctrl+Up sequences are drained whole: their digits must not
+# auto-submit a menu item. Enter afterwards still picks item 1 (L2TP).
+out = run(40, [b"\x1b[15~", b"\x1b[1;5A", b"\r"])
+clean = strip_ansi(out)
+check("F5/Ctrl+Up do not submit a menu item",
+      "Install Nginx" not in clean
+      and ("only for now" in clean or "easyl2tp is not installed" in clean))
+
+# 8c. Alt+key is ignored (not treated as bare ESC = exit).
+out = run(40, [b"\x1bx", b"\x1b[B", b"\r"])
+check("Alt+key is ignored, menu still works", "Xray proxy panel" in strip_ansi(out))
+
+# 8d. Under a C locale the banner still renders as block art (the script
+# re-execs once with a UTF-8 locale instead of printing literal \u text).
+out = run(40, [], env={"LANG": "C", "LC_ALL": "C"})
+txt = strip_ansi(out)
+check("C locale: banner art renders, no literal \\u text",
+      "\u2588" in txt and "\\u2588" not in txt)
+
 # 9. Short terminal (<30 rows) gets the compact banner, no art.
 out = run(24, [])
 txt = strip_ansi(out)

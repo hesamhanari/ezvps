@@ -74,6 +74,15 @@ tui_interactive() {
     [[ -t 0 && -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]
 }
 
+# The glyphs below are $'\uXXXX' escapes, which bash expands to the locale
+# charset at startup; under a C/POSIX locale they stay literal "\u2588"
+# text and garble the menu. On a real terminal, re-exec once with a UTF-8
+# locale in that case (assigning LC_ALL mid-script does not change the
+# expansion). Non-terminal runs never print the glyphs, so they skip this.
+if [[ -t 0 && -t 1 && $'\u2588' == '\u2588' && -z "${EZVPS_UTF8_REEXEC:-}" ]]; then
+    EZVPS_UTF8_REEXEC=1 LC_ALL=C.UTF-8 exec "$BASH" "$0" "$@"
+fi
+
 # TUI glyphs as \u escapes, so this file stays pure ASCII: literal Unicode
 # was once mangled into '?' by a commit pipeline, and the whole banner
 # rendered as question marks. Never paste a literal glyph into this file.
@@ -354,7 +363,7 @@ TUI_CHOICE=""
 tui_select() {
     local prompt="$1" zero_label="$2"
     shift 2
-    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key rest
+    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key seq b
     local dots=() dot dcol
     TUI_CHOICE=""
     # Status dots (main menu only): the caller fills TUI_DOTS with one
@@ -447,8 +456,22 @@ tui_select() {
         }
 
         if [[ "$key" == $'\x1b' ]]; then
-            read -rsn2 -t 0.1 rest || rest=""
-            case "$rest" in
+            # Escape sequence: read the next byte; a bare ESC (nothing
+            # follows within the timeout) means Back. CSI/SS3 sequences
+            # ([... / O...) are drained to their final byte so leftover
+            # digits from F-keys or modified arrows can never be read as
+            # menu digits. Alt+key (ESC + one other byte) is ignored.
+            seq=""
+            if IFS= read -rsn1 -t 0.1 b; then
+                seq="$b"
+                if [[ "$b" == "[" || "$b" == "O" ]]; then
+                    while IFS= read -rsn1 -t 0.05 b; do
+                        seq+="$b"
+                        [[ "$b" =~ [@-~] ]] && break
+                    done
+                fi
+            fi
+            case "$seq" in
                 "[A" | "OA")
                     buf=""
                     idx=$(((idx - 1 + total) % total))
@@ -630,8 +653,10 @@ l2tp_install() {
     require_cmds sha256sum || return 1
     l2tp_fetch_installer || return 1
     info "Running the easyl2tp installer..."
+    trap ':' INT
     bash "${L2TP_TMP_DIR}/install.sh"
     rc=$?
+    trap - INT
     l2tp_cleanup_tmp
     if ((rc != 0)); then
         err "easyl2tp installer exited with status ${rc}."
@@ -649,8 +674,11 @@ l2tp_launch() {
     local rc
     info ""
     info "Launching ezl2tp..."
+    # Ctrl-C in ezl2tp must return to the ezvps menu, not kill ezvps.
+    trap ':' INT
     ezl2tp
     rc=$?
+    trap - INT
     info ""
     if ((rc != 0)); then
         warn "ezl2tp exited with status ${rc}."
@@ -4387,8 +4415,10 @@ lc_run_script() {
         return 1
     fi
     info "Running the ${LC_LABEL} installer (sha256 verified)..."
+    trap ':' INT
     bash "${tmp}/install.sh" </dev/null
     rc=$?
+    trap - INT
     rm -rf "$tmp"; LC_TMP_DIR=""
     if ((rc != 0)); then
         err "The ${LC_LABEL} installer exited with status ${rc}."
@@ -4675,8 +4705,11 @@ lc_launch_menu() {
     info ""
     info "Opening ${LC_LABEL}'s own menu now. ${1}"
     info ""
+    # Ctrl-C in the tool must return to the ezvps menu, not kill ezvps.
+    trap ':' INT
     "$LC_BIN_FOUND"
     rc=$?
+    trap - INT
     info ""
     ((rc != 0)) && warn "${LC_LABEL} exited with status ${rc}."
     info "Returned to ezvps."
@@ -4695,12 +4728,14 @@ lc_run_tool() {
         info "${LC_LABEL} is not installed. Install it first."
         return 0
     fi
+    trap ':' INT
     if [[ "$LC_RUN_INPUT" == "tty" ]]; then
         "$LC_BIN_FOUND" "${LC_RUN_ARGS[@]}"
     else
         "$LC_BIN_FOUND" "${LC_RUN_ARGS[@]}" </dev/null
     fi
     rc=$?
+    trap - INT
     ((rc != 0)) && info "${LC_LABEL} exited with status ${rc}."
     return 0
 }
@@ -5103,7 +5138,11 @@ usr_add() {
     fi
     pw_state="not set (password login is locked)"
     if ask_yes_no "Set a password for '${name}' now? (the system's own passwd prompt asks for it; ezvps never sees it)"; then
-        if passwd -- "$name"; then
+        trap ':' INT
+        passwd -- "$name"
+        rc=$?
+        trap - INT
+        if ((rc == 0)); then
             pw_state="set with passwd"
         else
             warn "passwd did not finish. Set the password later with: passwd ${name}"
@@ -7941,8 +7980,12 @@ upd_check_cmd() {
         # An update is available (or the installed commit is unknown):
         # offer the already-fetched candidate right away. The write
         # preflight (backup directory) runs inside upd_apply_latest,
-        # after a yes, so declining writes nothing.
+        # after a yes, so declining writes nothing. UPD_FROM_CHECK also
+        # stops the already-latest path from recording the commit:
+        # a check writes nothing at all.
+        UPD_FROM_CHECK=1
         require_cmds bash && upd_apply_latest
+        UPD_FROM_CHECK=0
     fi
     upd_cleanup
     return 0
@@ -8035,6 +8078,8 @@ upd_apply_latest() {
         info "Already the latest script; nothing to replace."
         if [[ "$UPD_INST_COMMIT" == "$UPD_LATEST_COMMIT" ]]; then
             info "Install record already matches."
+        elif [[ "${UPD_FROM_CHECK:-0}" == "1" ]]; then
+            info "The install record does not name this commit yet; 'Update ezvps' records it."
         elif upd_state_write "$new_v" "$UPD_LATEST_COMMIT" "$UPD_SOURCE"; then
             info "Recorded ${new_v} (${UPD_LATEST_COMMIT:0:12})."
         else
