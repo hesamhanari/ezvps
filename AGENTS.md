@@ -25,10 +25,12 @@ managing a Debian (12, 13) or Ubuntu LTS (22.04, 24.04, 26.04) VPS as root. `ins
    messages. Use `192.0.2.x`, `198.51.100.x`, `203.0.113.x`, `example.com`,
    `testuser`, `<owner>`.
 6. **ezl2tp is separate.** Never copy or rewrite the ezl2tp installer into
-   this repo. Never download the private easyl2tp repo anonymously (no raw
-   URL `curl`/`wget`). The L2TP module launches an installed `ezl2tp`, or
-   prints `git clone` instructions with private auth. `install.sh` must
-   never modify an existing ezl2tp install.
+   this repo. The L2TP module launches an installed `ezl2tp`; when it is
+   missing (Debian 13 only), it shows the pinned source and offers to
+   install it: easyl2tp's own `install.sh` from the public
+   `hesamhanari/easyl2tp` repo at a pinned commit, SHA-256- and
+   `bash -n`-verified before it runs (`l2tp_fetch_installer`). `install.sh`
+   must never modify an existing ezl2tp install.
 7. **Never fail the menu.** Modules return 0 to the menu; show a clear
    message instead of crashing. A module added to the registry before it is
    built prints `<Label> is not implemented yet.` and returns
@@ -38,7 +40,7 @@ managing a Debian (12, 13) or Ubuntu LTS (22.04, 24.04, 26.04) VPS as root. `ins
 ## Layout
 
 ```
-ezvps                    the panel script (bash; menu + L2TP are builtins-only)
+ezvps                    the panel script (bash; menu + L2TP launcher are builtins-only)
 install.sh               installer
 tests/lint.sh            bash -n + shellcheck + hygiene scan
 tests/smoke-test.sh      automated smoke test (fake data, stubs, temp dirs)
@@ -52,7 +54,9 @@ SPEC.md  README.md  AGENTS.md
   errors explicitly so the menu survives).
 * Must pass `shellcheck` clean. Quote everything; use `[[ ]]`; `local`
   variables; functions named `module_<key>` for modules.
-* Menu and L2TP use bash builtins only. Module code may use coreutils and
+* Menu and the L2TP launcher use bash builtins only (the L2TP install path
+  uses `curl` + `sha256sum` for the pinned easyl2tp installer, like the
+  other installer modules). Module code may use coreutils and
   the few external commands its SPEC section lists (3x-ui: `systemctl`,
   `sha256sum`, `curl`, optionally `ss`/`sqlite3`/`hostname`; Nginx:
   `systemctl`, `apt-get`, `apt-cache`, `nginx`, `gpg`, `curl` (key only),
@@ -76,8 +80,9 @@ SPEC.md  README.md  AGENTS.md
   message; do not assume it.
 * Downloads: `curl` is allowed only in `xui_fetch_installer` / `xui_probe`,
   in `ngx_fetch_key` (the nginx.org signing key), in `acme_fetch_script`
-  (the pinned acme.sh script) and in `lc_fetch_installer` (the pinned Backpack installer and
-  the pinned Lazyports release binary and `SHA256SUMS`); git may touch the network only in `lc_fetch_source` (the
+  (the pinned acme.sh script), in `lc_fetch_installer` (the pinned Backpack installer and
+  the pinned Lazyports release binary and `SHA256SUMS`) and in
+  `l2tp_fetch_installer` (the pinned easyl2tp installer); git may touch the network only in `lc_fetch_source` (the
   pinned ctunnel commit, https only) and in `upd_fetch_latest` (a shallow clone of `main` of the user's own
   private ezvps repository, https/ssh only, with the user's own authentication). Lint enforces both.
   Download to a temp file, show URL and hash, verify, ask, then run (Backpack, ctunnel

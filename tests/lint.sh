@@ -15,7 +15,7 @@ bad() {
     fail=1
 }
 
-SCRIPTS=(ezvps install.sh tests/lint.sh tests/smoke-test.sh)
+SCRIPTS=(ezvps install.sh tests/lint.sh tests/smoke-test.sh tests/tui-test.sh)
 
 # 1. syntax + shellcheck
 if ! command -v shellcheck >/dev/null 2>&1; then
@@ -69,14 +69,21 @@ done
 #      to a shell.
 bad_curl="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
-    fn != "" {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-        o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+    {
+        # Count braces on a copy with quoted spans and comments removed, so
+        # braces inside strings/regexes cannot end a function early. Every
+        # line is inspected, top-level code included (fn == "").
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[[:space:]($`])(curl|wget)[[:space:]]+-/) {
             if (fn != "xui_fetch_installer()" && fn != "xui_probe()" && fn != "ngx_fetch_key()" && fn != "acme_fetch_script()" && fn != "lc_fetch_installer()" && fn != "l2tp_fetch_installer()") print NR": "$0
         }
-        depth += o - c
-        if (depth <= 0) { fn=""; depth=0 }
+        if (fn != "") {
+            o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+            depth += o - c
+            if (depth <= 0) { fn=""; depth=0 }
+        }
     }' ezvps)"
 if [[ -n "$bad_curl" ]]; then
     bad "ezvps: curl/wget outside xui_fetch_installer/xui_probe/ngx_fetch_key/acme_fetch_script/lc_fetch_installer/l2tp_fetch_installer:"
@@ -84,14 +91,18 @@ if [[ -n "$bad_curl" ]]; then
 fi
 bad_git="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
-    fn != "" {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-        o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+    {
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         if ($0 !~ /^[[:space:]]*#/ && $0 ~ /[[:space:]](fetch|clone|pull|ls-remote|submodule)[[:space:]]/ && $0 ~ /"\$\{g\[@\]\}"|git[[:space:]]+-/) {
             if (fn != "lc_fetch_source()" && fn != "upd_fetch_latest()") print NR": "$0
         }
-        depth += o - c
-        if (depth <= 0) { fn=""; depth=0 }
+        if (fn != "") {
+            o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+            depth += o - c
+            if (depth <= 0) { fn=""; depth=0 }
+        }
     }' ezvps)"
 if [[ -n "$bad_git" ]]; then
     bad "ezvps: git network access outside lc_fetch_source/upd_fetch_latest:"
@@ -105,7 +116,9 @@ done
 bad_inst_curl="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
     {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         # A presence check (command -v curl) and a package name (pkgs+=(curl))
         # are not downloads; strip them before testing for an invocation.
         check = line
@@ -161,6 +174,17 @@ if ! grep -qE '^LC_BACKPACK_REPO="AminMGMT/BackPack"$' ezvps ||
     ! grep -qE '^LC_LAZYPORTS_SHA256_AMD64="[0-9a-f]{64}"$' ezvps ||
     ! grep -qE '^LC_LAZYPORTS_SHA256_ARM64="[0-9a-f]{64}"$' ezvps; then
     bad "ezvps: the Backpack/ctunnel/Lazyports pins (repo, tag or commit, sha256 per architecture for Lazyports) are missing or malformed"
+fi
+# easyl2tp: the installer is pinned to a full commit plus a SHA-256, and the
+# URL is built from the pin, never a branch.
+if ! grep -qE '^L2TP_UPSTREAM="hesamhanari/easyl2tp"$' ezvps ||
+    ! grep -qE '^L2TP_PINNED_COMMIT="[0-9a-f]{40}"$' ezvps ||
+    ! grep -qE '^L2TP_INSTALLER_SHA256="[0-9a-f]{64}"$' ezvps; then
+    bad "ezvps: the easyl2tp pin (L2TP_UPSTREAM, L2TP_PINNED_COMMIT, L2TP_INSTALLER_SHA256) is missing or malformed"
+fi
+# shellcheck disable=SC2016 # the literal ${...} text of the URL line in ezvps
+if ! grep -qF 'L2TP_INSTALLER_URL="https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh"' ezvps; then
+    bad "ezvps: the easyl2tp installer URL must be built from the pinned commit"
 fi
 # shellcheck disable=SC2016 # the literal ${...} text of the URL lines in ezvps
 if ! grep -qF 'LC_URL="https://raw.githubusercontent.com/${LC_BACKPACK_REPO}/${LC_BACKPACK_TAG}/install.sh"' ezvps ||

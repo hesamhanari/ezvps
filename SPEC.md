@@ -2,7 +2,7 @@
 
 Version: 0.0.1 (in development). This file is the source of truth for scope.
 Each later PR implements one module from the list below and updates the
-status table here. Done so far: L2TP (PR 1), 3x-ui (PR 2), Nginx (PR 3, conf.d in PR 4, nginx.org stable in PR 5), Ubuntu 24.04 LTS support (PR 6), Debian and Ubuntu LTS family support (PR 7), Certificates and the new Nginx site template (PR 8), the Backpack, ctunnel and Lazyports lifecycle modules (PR 9), SSH and Users (PR 10), Firewall (PR 11), Backup, Check For Updates and Uninstall (PR 12): **the panel is complete, every menu item is implemented**. Later: a Run item and shorter install/status output for the lifecycle submenu (6.5).
+status table here. Done so far: L2TP (PR 1), 3x-ui (PR 2), Nginx (PR 3, conf.d in PR 4, nginx.org stable in PR 5), Ubuntu 24.04 LTS support (PR 6), Debian and Ubuntu LTS family support (PR 7), Certificates and the new Nginx site template (PR 8), the Backpack, ctunnel and Lazyports lifecycle modules (PR 9), SSH and Users (PR 10), Firewall (PR 11), Backup, Check For Updates and Uninstall (PR 12): **the panel is complete, every menu item is implemented** (the lifecycle Run item and shorter install/status output followed in PR 16).
 
 ## 1. What ezvps is
 
@@ -17,7 +17,8 @@ ctunnel: `git`, `make`, `gcc` and the OpenSSL and zlib development packages. Laz
 prebuilt binary and needs no Go; SSH and Users: `sudo`, only when you ask for sudo access on a
 system without it. It never installs the OpenSSH server; Firewall: nothing, it uses the firewall
 backend that is already present and never installs one; Check For Updates and Update ezvps: `git`, only to fetch
-the private repository with the user's own authentication, never installed by ezvps; Backup, Restore and Uninstall:
+the repository recorded in `install.state` with the user's own authentication; when `git` is missing ezvps offers
+to install it, and `install.sh` installs `git`, `curl` and `diffutils` on first install; Backup, Restore and Uninstall:
 nothing beyond coreutils, `cmp` and `bash`).
 
 ### 1.1 Supported systems
@@ -257,8 +258,10 @@ module runs on all five supported systems (section 1.1), **except L2TP, which is
 * If `ezl2tp` exists on `PATH`: print `Launching ezl2tp...`, run it as a
   child process (not `exec`), then print `Returned to ezvps.` and go back to
   the menu. A non-zero exit from ezl2tp is reported but never fails ezvps.
-* If it does not exist: print `easyl2tp is not installed.` and ask
-  `Install it now?` (default no, EOF is no). Declining changes nothing.
+* If it does not exist: print `easyl2tp is not installed.`, then the pinned
+  source (`Source: https://github.com/hesamhanari/easyl2tp (pinned commit
+  <short commit>, sha256-verified)`), and ask `Install it now?` (default no,
+  EOF is no). Declining changes nothing.
   On yes, ezvps downloads easyl2tp's own `install.sh` (public repo
   `hesamhanari/easyl2tp`) at a **pinned commit** into a temp file, verifies
   its **pinned SHA-256** and `bash -n`, and only then runs it. The installer
@@ -1731,9 +1734,10 @@ entries are counted, not listed. Backups that other modules make in the same dir
    step 1 wrote**: files it created are removed, files it replaced are put back from the pre-restore
    backup, the rollback is verified, `nginx -t` is run again, nginx is not reloaded, and the script and state
    files have not been touched yet.
-6. Step 2, state files, then the ezvps script (atomic, mode 755): each is verified byte for byte, the
-   script also by `bash -n` and `--version`. A script that does not verify is replaced by the pre-restore
-   copy again.
+6. Step 2, the ezvps script first (atomic, mode 755), then the state files: each is verified byte for byte, the
+   script also by `bash -n` and `--version`. The script goes first so state files are never left mismatched
+   with it on rollback: a script that does not verify is replaced by the pre-restore copy again, and the
+   state files are then skipped.
 7. The report says what was restored (each line backed by the verification above), what was skipped and why,
    and where the pre-restore backup is.
 

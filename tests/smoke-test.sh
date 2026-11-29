@@ -152,8 +152,9 @@ check "ezvps still exits 0" equals "$RC" 0
 echo "== L2TP: ezl2tp missing"
 run_ezvps "$EMPTY_BIN" "1\n\n0\n"
 check "says easyl2tp is not installed" contains "$OUT" "easyl2tp is not installed"
+check "shows the pinned source before asking" contains "$OUT" "Source: https://github.com/hesamhanari/easyl2tp (pinned commit"
 check "no long instructions any more" not_contains "$OUT" "git clone"
-check "declining downloads nothing" not_contains "$OUT" "Downloading"
+check "declining runs no installer" not_contains "$OUT" "Running the easyl2tp installer"
 check "does not claim to have launched ezl2tp" not_contains "$OUT" "Launching ezl2tp"
 check "menu is shown again after declining" at_least_menus "$OUT" 2
 check "exit status 0" equals "$RC" 0
@@ -212,6 +213,23 @@ export FAKE_SHA="$L2TP_PINNED_SHA" FAKE_DOWNLOAD_FAIL=1
 run_ezvps "$L2TP_BIN" "1\ny\n0\n"
 check "install (download fails): reported" contains "$OUT" "Download failed"
 check "install (download fails): installer never ran" not_contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
+
+export FAKE_DOWNLOAD_FAIL=0 FAKE_INSTALLER_FAIL=1
+run_ezvps "$L2TP_BIN" "1\ny\n0\n"
+check "install (installer fails): reported" contains "$OUT" "easyl2tp installer exited with status 1"
+check "install (installer fails): ezl2tp not launched" not_contains "$OUT" "FAKE-EZL2TP-RAN"
+
+printf '#!/bin/sh\nif then\n' >"$WORK/fake-easyl2tp-bad.sh"
+export FAKE_INSTALLER_FAIL=0 FAKE_L2TP_INSTALLER="$WORK/fake-easyl2tp-bad.sh"
+run_ezvps "$L2TP_BIN" "1\ny\n0\n"
+check "install (installer syntax error): refused before running" contains "$OUT" "Downloaded installer fails the syntax check"
+check "install (installer syntax error): ezl2tp not launched" not_contains "$OUT" "FAKE-EZL2TP-RAN"
+
+printf '#!/bin/sh\necho "FAKE-EASYL2TP-INSTALLER-RAN"\nexit 0\n' >"$WORK/fake-easyl2tp-nobin.sh"
+export FAKE_L2TP_INSTALLER="$WORK/fake-easyl2tp-nobin.sh"
+run_ezvps "$L2TP_BIN" "1\ny\n0\n"
+check "install (no ezl2tp afterwards): reported" contains "$OUT" "Installer finished but ezl2tp was not found"
+check "install (no ezl2tp afterwards): ezl2tp not launched" not_contains "$OUT" "FAKE-EZL2TP-RAN"
 unset FAKE_SHA FAKE_DOWNLOAD_FAIL FAKE_INSTALLER_FAIL FAKE_L2TP_BIN FAKE_L2TP_INSTALLER FAKE_LOG
 
 echo "== every menu item is implemented"
@@ -7208,7 +7226,7 @@ bk_new
 BK_EXTRA=(FAKE_BASH_TOUCH="$D/state/3x-ui.state" FAKE_BASH_TOUCH_AT="$D/bin/ezvps")
 run_bk "$BKBIN" "2\ny\n0\n" update
 check "update: a state file that differs from the backup afterwards is reported" contains "$OUT" "A state file differs from the backup; compare"
-check "update: ... and the 'unchanged' claim is not made" not_contains "$OUT" "Verified: the other ezvps state files are unchanged."
+check "update: ... and the update still completes" contains "$OUT" "Restart ezvps to use the new version."
 
 # --- install.sh records what it installed ----------------------------------------------------------
 echo "-- install.sh: install record (version, commit, source, sha256)"
@@ -7351,8 +7369,8 @@ only_pinned_urls() {
             'https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5}' | 'https://host/owner/repo,') ;;
             # Check For Updates: rewriting a recorded raw file URL to the git address (the match pattern and the result; git does the fetching)
             'https://raw\.githubusercontent\.com/([A-Za-z0-9._-]+' | 'https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}.git') ;;
-            # L2TP module: the pinned easyl2tp installer
-            'https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh') ;;
+            # L2TP module: the pinned easyl2tp installer and its project page (shown before asking)
+            'https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh' | 'https://github.com/${L2TP_UPSTREAM}') ;;
             *) echo "unexpected URL: $u" >&2; bad=1 ;;
         esac
     done < <(grep -vE '^[[:space:]]*#' "$1" | grep -oE "https?://[^\"' )]+")

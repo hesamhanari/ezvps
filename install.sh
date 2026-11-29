@@ -356,7 +356,7 @@ report_ezl2tp() {
     if PATH="${BIN_DIR}:${PATH}" command -v ezl2tp >/dev/null 2>&1; then
         info "ezl2tp found; left untouched."
     else
-        info "ezl2tp not found. The L2TP menu entry will show how to install it."
+        info "ezl2tp not found. The L2TP menu entry can install it."
     fi
 }
 

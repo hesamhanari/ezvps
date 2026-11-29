@@ -121,10 +121,13 @@ Menu:
   changes nothing, does not launch or install ezl2tp, and returns to the menu.
 * If the `ezl2tp` command is installed, ezvps launches it and brings you
   back to the menu when it exits.
-* If not, ezvps prints instructions to install it from its **private**
-  repository with `git clone` and your own GitHub authentication, then
-  returns to the menu. ezvps never downloads that repo anonymously and does
-  not bundle the ezl2tp installer.
+* If not, ezvps shows the pinned source (the public
+  `hesamhanari/easyl2tp` repository at a pinned commit) and asks
+  `Install it now?`. On yes it downloads easyl2tp's own `install.sh` at
+  that commit, verifies its pinned SHA-256 and `bash -n`, runs it (the
+  installer brings its own dependencies), then launches `ezl2tp`.
+  Declining changes nothing. ezvps does not bundle or reimplement the
+  ezl2tp installer.
 
 ### 3x-ui
 

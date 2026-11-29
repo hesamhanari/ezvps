@@ -66,12 +66,14 @@ block on every other supported system)
 
 **3a. ezl2tp NOT installed**
 
-- [ ] `ezvps` -> `1` shows "ezl2tp is not installed" plus git clone instructions
-- [ ] instructions mention the private repo and authentication; no raw download command
-- [ ] after Enter, the menu is shown again; `0` exits with status 0
+- [ ] `ezvps` -> `1` shows "easyl2tp is not installed." plus the pinned
+      `Source:` line and asks `Install it now?`
+- [ ] answering no (Enter) changes nothing; the menu is shown again; `0`
+      exits with status 0
+- [ ] answering yes downloads the pinned easyl2tp installer, verifies it,
+      installs ezl2tp and launches it
 
-**3b. ezl2tp installed** (install it yourself via the git clone route; do not
-script it from ezvps)
+**3b. ezl2tp installed** (via 3a's yes, or easyl2tp's own installer)
 
 - [ ] `ezvps` -> `1` prints `Launching ezl2tp...` and ezl2tp's own menu opens
 - [ ] leaving ezl2tp prints `Returned to ezvps.` and the ezvps menu returns
