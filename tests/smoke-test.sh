@@ -1645,6 +1645,14 @@ check "add again: file unchanged" equals "$(file_sum "$F")" "$SUM"
 check "add again: still a single site file" equals "$(find "$EZVPS_NGINX_DIR/conf.d" -type f | wc -l)" 1
 check "add again: no second reload" equals "$(nlog_count '^systemctl reload nginx$')" 1
 check "add again: no backup" equals "$(ngx_backups example.com)" 0
+ln -s "$F" "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
+run_ezvps "$NGX_BOX_INST" "${N}5\nlink.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
+check "add: a symlinked site file is refused" contains "$OUT" "exists but is not a regular file"
+check "add: the symlink target is unchanged" equals "$(file_sum "$F")" "$SUM"
+run_ezvps "$NGX_BOX_INST" "${N}6\nlink.example.com\n\n0\n\n0\n"
+check "remove: a symlinked site file is refused" contains "$OUT" "is not a regular file; ezvps will not remove it"
+check "remove: the symlink is still there" test -L "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
+rm -f "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
 run_ezvps "$NGX_BOX_INST" "${N}5\nexample.com\n127.0.0.1:4000\nn\n\n0\n\n0\n"
 check "different upstream: finds the existing site and asks before overwriting" contains "$OUT" "A site for example.com already exists"
 check "different upstream, declined: cancelled" contains "$OUT" "Cancelled. Nothing was changed."
@@ -4858,7 +4866,8 @@ check "key: a new authorized_keys is created" test -f "$AK"
 check "key: the key line is in it exactly once" equals "$(count_in_file "$AK" "$SSH_BLOB_ED")" 1
 check "key: authorized_keys is mode 600" equals "$(stat -c %a "$AK")" 600
 check "key: .ssh is mode 700" equals "$(stat -c %a "$FIX/home/testuser/.ssh")" 700
-check "key: ownership is set to the user's uid:gid on .ssh and authorized_keys" log_has "chown 2002:2002 $FIX/home/testuser/.ssh $AK"
+check "key: ownership is set to the user's uid:gid on .ssh" log_has "chown 2002:2002 $FIX/home/testuser/.ssh"
+check "key: the temp file is chowned before the rename" log_has "chown 2002:2002 $FIX/home/testuser/.ssh/.ezvps-ak."
 check "key: reports the user and file" contains "$OUT" "Key added for testuser: ${AK}"
 check "key: the key data is never printed" not_contains "$OUT" "$SSH_BLOB_ED"
 check "key: shows only the type and comment" contains "$OUT" "type    : ssh-ed25519"
@@ -4952,9 +4961,15 @@ FAKE_CHOWN_RC=1 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: a failing chown is reported, not hidden" contains "$OUT" "Could not set up"
 check "key: a failing chown does not claim success" not_contains "$OUT" "Key added for"
 ssh_new
+mkdir -p "$FIX/home/testuser/.ssh"
+printf '# old keys\n' >"$FIX/home/testuser/.ssh/authorized_keys"
+FAKE_CHOWN_RC=1 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
+check "key: a failing chown restores the previous authorized_keys" equals "$(<"$FIX/home/testuser/.ssh/authorized_keys")" "# old keys"
+check "key: a failing chown leaves no temp file behind" test -z "$(find "$FIX/home/testuser/.ssh" -name '.ezvps-ak.*')"
+ssh_new
 run_ssh "5\nroot\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: root can receive a key (its own home directory)" test -s "$FIX/root/.ssh/authorized_keys"
-check "key: root's authorized_keys is owned by uid 0" log_has "chown 0:0 $FIX/root/.ssh $FIX/root/.ssh/authorized_keys"
+check "key: the temp file is chowned before the rename" log_has "chown 0:0 $FIX/root/.ssh/.ezvps-ak."
 ssh_new
 OUT="$(printf '5\ntestuser\n%s\ny\n0\n' "$SSH_KEY_LINE" | env -u EZVPS_SKIP_OS_CHECK EZVPS_OS_RELEASE="$OSD/ubuntu2510" PATH="$SSHBIN" "$BASH_BIN" "$EZVPS" ssh 2>&1)"
 check "key: unsupported system is refused before any prompt" contains "$OUT" "SSH and Users needs a supported system"
@@ -6804,6 +6819,31 @@ bk_tamper "a symlink inside a certificate directory" t_cert_link
 bk_tamper "a directory inside the state part" t_state_dir
 bk_tamper "a symlink inside the state part" t_state_link
 bk_tamper "a symlinked script" t_bin_link
+t_top_link() { ln -s /etc/passwd "$BKA/top-link"; }
+t_top_file() { printf 'x\n' >"$BKA/extra.txt"; }
+t_bin_extra() { ln -s /etc/passwd "$BKA/bin/extra"; }
+t_dotdot_state() { ln -s /etc/passwd "$BKA/state/..evil.state"; }
+t_dotdot_cert() { ln -s /etc/passwd "$BKA/certs/example.com/..link.pem"; }
+bk_tamper "a symlink at the top level" t_top_link
+bk_tamper "an extra file at the top level" t_top_file
+bk_tamper "an extra entry in the bin part" t_bin_extra
+bk_tamper "a ..name symlink inside the state part" t_dotdot_state
+bk_tamper "a ..name symlink inside a certificate directory" t_dotdot_cert
+
+bk_restore_setup
+mkdir -p "$D/elsewhere"
+rm -rf "$D/certs/example.com"
+ln -s "$D/elsewhere" "$D/certs/example.com"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live certificate directory is refused" contains "$OUT" "is a symbolic link; certificates will not be restored"
+check "restore: nothing was written through the certificate symlink" test ! -e "$D/elsewhere/privkey.pem"
+bk_restore_setup
+mkdir -p "$D/elsewhere-state"
+rm -rf "$D/state"
+ln -s "$D/elsewhere-state" "$D/state"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live state directory is refused" contains "$OUT" "is a symbolic link; state files will not be restored"
+check "restore: nothing was written through the state symlink" test ! -e "$D/elsewhere-state/3x-ui.state"
 
 # --- check for updates -----------------------------------------------------------------------------
 echo "-- Check for updates"
@@ -7470,6 +7510,16 @@ OUT="$(PATH="$EMPTY_BIN:/usr/bin:/bin" EZVPS_BIN_DIR="$IBIN" EZVPS_BACKUP_DIR="$
 RC=$?
 check "install without ezl2tp exits 0" equals "$RC" 0
 check "install without ezl2tp says so" contains "$OUT" "ezl2tp not found"
+
+# A dangling symlink at the target must not abort the install.
+IDANG="$WORK/inst-dangling"
+mkdir -p "$IDANG/bin" "$IDANG/backup" "$IDANG/state"
+ln -s /nonexistent/ezvps "$IDANG/bin/ezvps"
+OUT="$(EZVPS_BIN_DIR="$IDANG/bin" EZVPS_BACKUP_DIR="$IDANG/backup" EZVPS_STATE_DIR="$IDANG/state" "$BASH_BIN" "$INSTALL" 2>&1)"
+RC=$?
+check "dangling symlink target: install exits 0" equals "$RC" 0
+check "dangling symlink target: ezvps is installed" test -x "$IDANG/bin/ezvps"
+check "dangling symlink target: the symlink itself was backed up" bash -c 'test -L "$(find "$1" -maxdepth 1 -name "ezvps.*" | head -n1)"' _ "$IDANG/backup"
 
 # Needed programs (git, curl, diffutils) are installed without asking when
 # missing; a failure only warns and ezvps still installs.

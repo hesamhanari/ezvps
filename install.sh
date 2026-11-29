@@ -246,7 +246,7 @@ backup_existing() {
     mkdir -p "$BACKUP_DIR" || die "cannot create backup directory ${BACKUP_DIR}"
     chmod 700 "$BACKUP_DIR" 2>/dev/null || true
     dest="${BACKUP_DIR}/ezvps.${stamp}.$$"
-    cp -p "$TARGET" "$dest" || die "backup of ${TARGET} failed; leaving it untouched"
+    cp -a -- "$TARGET" "$dest" || die "backup of ${TARGET} failed; leaving it untouched"
     info "Backed up existing ${TARGET} to ${dest}"
 }
 
