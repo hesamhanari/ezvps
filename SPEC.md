@@ -2,7 +2,7 @@
 
 Version: 0.0.1 (in development). This file is the source of truth for scope.
 Each later PR implements one module from the list below and updates the
-status table here. Done so far: L2TP (PR 1), 3x-ui (PR 2), Nginx (PR 3, conf.d in PR 4, nginx.org stable in PR 5), Ubuntu 24.04 LTS support (PR 6), Debian and Ubuntu LTS family support (PR 7), Certificates and the new Nginx site template (PR 8), the Backpack, ctunnel and Lazyports lifecycle modules (PR 9), SSH and Users (PR 10), Firewall (PR 11), Backup, Check For Updates and Uninstall (PR 12): **the panel is complete, every menu item is implemented**. Later: a Run item and shorter install/status output for the lifecycle submenu (6.5).
+status table here. Done so far: L2TP (PR 1), 3x-ui (PR 2), Nginx (PR 3, conf.d in PR 4, nginx.org stable in PR 5), Ubuntu 24.04 LTS support (PR 6), Debian and Ubuntu LTS family support (PR 7), Certificates and the new Nginx site template (PR 8), the Backpack, ctunnel and Lazyports lifecycle modules (PR 9), SSH and Users (PR 10), Firewall (PR 11), Backup, Check For Updates and Uninstall (PR 12): **the panel is complete, every menu item is implemented** (the lifecycle Run item and shorter install/status output followed in PR 16).
 
 ## 1. What ezvps is
 
@@ -17,7 +17,8 @@ ctunnel: `git`, `make`, `gcc` and the OpenSSL and zlib development packages. Laz
 prebuilt binary and needs no Go; SSH and Users: `sudo`, only when you ask for sudo access on a
 system without it. It never installs the OpenSSH server; Firewall: nothing, it uses the firewall
 backend that is already present and never installs one; Check For Updates and Update ezvps: `git`, only to fetch
-the private repository with the user's own authentication, never installed by ezvps; Backup, Restore and Uninstall:
+the repository recorded in `install.state` with the user's own authentication; when `git` is missing ezvps offers
+to install it, and `install.sh` installs `git`, `curl` and `diffutils` on first install; Backup, Restore and Uninstall:
 nothing beyond coreutils, `cmp` and `bash`).
 
 ### 1.1 Supported systems
@@ -257,8 +258,10 @@ module runs on all five supported systems (section 1.1), **except L2TP, which is
 * If `ezl2tp` exists on `PATH`: print `Launching ezl2tp...`, run it as a
   child process (not `exec`), then print `Returned to ezvps.` and go back to
   the menu. A non-zero exit from ezl2tp is reported but never fails ezvps.
-* If it does not exist: print `easyl2tp is not installed.` and ask
-  `Install it now?` (default no, EOF is no). Declining changes nothing.
+* If it does not exist: print `easyl2tp is not installed.`, then the pinned
+  source (`Source: https://github.com/hesamhanari/easyl2tp (pinned commit
+  <short commit>, sha256-verified)`), and ask `Install it now?` (default no,
+  EOF is no). Declining changes nothing.
   On yes, ezvps downloads easyl2tp's own `install.sh` (public repo
   `hesamhanari/easyl2tp`) at a **pinned commit** into a temp file, verifies
   its **pinned SHA-256** and `bash -n`, and only then runs it. The installer
@@ -1733,10 +1736,11 @@ entries are counted, not listed. Backups that other modules make in the same dir
    symlink rolls back everything step 1 wrote**: files it created are removed, files it replaced are put
    back from the pre-restore backup, the rollback is verified, `nginx -t` is run again, nginx is not
    reloaded, and the script and state files have not been touched yet.
-6. Step 2, state files, then the ezvps script (atomic, mode 755): symlinked live state directories,
-   state files and `/usr/local/bin/ezvps` are refused; each restored file is verified byte for byte, the
-   script also by `bash -n` and `--version`. A script that does not verify is replaced by the pre-restore
-   copy again.
+6. Step 2, the ezvps script first (atomic, mode 755), then the state files: symlinked live state directories,
+   state files and `/usr/local/bin/ezvps` are refused; each is verified byte for byte, the script also by
+   `bash -n` and `--version`. The script goes first so state files are never left mismatched with it on
+   rollback: a script that does not verify is replaced by the pre-restore copy again, and the state files are
+   then skipped.
 7. The report says what was restored (each line backed by the verification above), what was skipped and why,
    and where the pre-restore backup is.
 
@@ -1763,11 +1767,11 @@ Module key `update` maps to `module_update`; helpers are prefixed `upd_`.
 
 #### Where the latest version comes from, and the authentication
 
-In checkout mode, `install.sh` downloads nothing and has no credentials: it runs from a checkout the user cloned **with their
-own authentication** (GitHub CLI login, SSH key, or a token typed at git's prompt). Check For Updates uses
-exactly that method and no other: **`git` against the private repository the checkout came from**, so
-nothing private is hardcoded and nothing is ever fetched from an anonymous or public URL (no `curl`, no
-`wget`, no raw URL).
+In checkout mode, `install.sh` downloads nothing and has no credentials: it runs from a checkout the user cloned
+(using their own authentication when needed: GitHub CLI login, SSH key, or a token typed at git's prompt).
+Check For Updates uses **`git` against the repository recorded in `install.state`** (with the user's own
+authentication when needed), so no credentials or repository address are hardcoded and nothing is fetched
+with `curl`, `wget`, or a raw file URL.
 
 * `install.sh` records the checkout's `origin` as `source` in `install.state` (below), with any user name
   or token in an `https://` address **removed**. Only these forms are accepted, here and again by ezvps
@@ -1961,12 +1965,13 @@ Defaults are the real paths; none of these relax a check on a real server.
 
 ## 8. Tests
 
-* `tests/lint.sh`: `bash -n` + `shellcheck` on every script, plus a hygiene
+* `tests/lint.sh`: `bash -n` + `shellcheck` on every script (`ezvps`, `install.sh`, `tests/lint.sh`,
+  `tests/smoke-test.sh`, `tests/tui-test.sh`), plus a hygiene
   scan (no non-documentation IPs, key material or token patterns) and the
   download rules: `curl` only inside `xui_fetch_installer` / `xui_probe` /
-  `ngx_fetch_key` / `acme_fetch_script` / `lc_fetch_installer`, git network access only in `lc_fetch_source` and `upd_fetch_latest`, no
+  `ngx_fetch_key` / `acme_fetch_script` / `lc_fetch_installer` / `l2tp_fetch_installer`, git network access only in `lc_fetch_source` and `upd_fetch_latest`, no
   download piped into a shell, `curl`/`wget` in `install.sh` allowed only inside `fetch_ezvps`, installer URL pinned to
-  a tag (not `master`), pin constants present.
+  a tag (not `master`), pin constants present (including the `L2TP_UPSTREAM` / `L2TP_PINNED_COMMIT` / `L2TP_INSTALLER_SHA256` / `L2TP_INSTALLER_URL` easyl2tp pin).
 * `tests/smoke-test.sh`: runs in a temp dir with an empty/stub `PATH`;
   covers the exact menu, the L2TP launch path with a fake `ezl2tp` stub
   (success and non-zero exit), the missing-ezl2tp path, every
@@ -2250,7 +2255,7 @@ Defaults are the real paths; none of these relax a check on a real server.
   the nginx.org suite is not hardcoded, that the repository URL is the stable
   one (never mainline), the key URL, the fingerprint pins and the priority-900
   pin are present, that `curl` is used only in the 3x-ui download/probe
-  functions, `ngx_fetch_key`, `acme_fetch_script` and `lc_fetch_installer`, that the Backpack, ctunnel and Lazyports pins (repository, tag or full commit, SHA-256; for Lazyports the release tag and one SHA-256 per architecture) are present and well formed and their installer or release URLs are built from the pin, that the installer runs with `</dev/null`, that git touches the network only in `lc_fetch_source` and `upd_fetch_latest` (https and ssh only), that the Backup, Check For Updates and Uninstall code downloads nothing, uses `rm -rf` only for this run's own discarded backup and the update temp directory, lets Uninstall remove nothing but the script and the state files, and never prints a private key, that the acme.sh pin (tag,
+  functions, `ngx_fetch_key`, `acme_fetch_script`, `lc_fetch_installer` and `l2tp_fetch_installer`, that the easyl2tp pin (`L2TP_UPSTREAM`, `L2TP_PINNED_COMMIT`, `L2TP_INSTALLER_SHA256`, and `L2TP_INSTALLER_URL` built from the pinned commit) and the Backpack, ctunnel and Lazyports pins (repository, tag or full commit, SHA-256; for Lazyports the release tag and one SHA-256 per architecture) are present and well formed and their installer or release URLs are built from the pin, that the installer runs with `</dev/null`, that git touches the network only in `lc_fetch_source` and `upd_fetch_latest` (https and ssh only), that the Backup, Check For Updates and Uninstall code downloads nothing, uses `rm -rf` only for this run's own discarded backup and the update temp directory, lets Uninstall remove nothing but the script and the state files, and never prints a private key, that the acme.sh pin (tag,
   exact tag-based URL, SHA-256) is present and well formed, and that the script has
   no `get.acme.sh`, DNS-validation, DNS-credential or certbot code.
 * **Operating systems** (`== operating systems` in the smoke test, always with

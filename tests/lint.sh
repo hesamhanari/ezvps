@@ -15,7 +15,7 @@ bad() {
     fail=1
 }
 
-SCRIPTS=(ezvps install.sh tests/lint.sh tests/smoke-test.sh)
+SCRIPTS=(ezvps install.sh tests/lint.sh tests/smoke-test.sh tests/tui-test.sh)
 
 # 1. syntax + shellcheck
 if ! command -v shellcheck >/dev/null 2>&1; then
@@ -61,22 +61,29 @@ done
 #      and the pinned easyl2tp installer download (l2tp_fetch_installer); never
 #      from L2TP or anywhere else.
 #    - git may touch the network only in lc_fetch_source (the pinned ctunnel commit) and
-#      upd_fetch_latest (main of the user's private ezvps repository, with the user's own
-#      authentication; never an anonymous URL).
+#      upd_fetch_latest (main of the repository recorded in install.state, with the user's own
+#      authentication when needed).
 #    - Nothing is ever piped or process-substituted from the network into a shell.
 #    - install.sh downloads only the ezvps script itself, only in fetch_ezvps,
 #      to a file, verified (bash -n + version as text) before install, never piped
 #      to a shell.
 bad_curl="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
-    fn != "" {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-        o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+    {
+        # Count braces on a copy with quoted spans and comments removed, so
+        # braces inside strings/regexes cannot end a function early. Every
+        # line is inspected, top-level code included (fn == "").
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[[:space:]($`])(curl|wget)[[:space:]]+-/) {
             if (fn != "xui_fetch_installer()" && fn != "xui_probe()" && fn != "ngx_fetch_key()" && fn != "acme_fetch_script()" && fn != "lc_fetch_installer()" && fn != "l2tp_fetch_installer()") print NR": "$0
         }
-        depth += o - c
-        if (depth <= 0) { fn=""; depth=0 }
+        if (fn != "") {
+            o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+            depth += o - c
+            if (depth <= 0) { fn=""; depth=0 }
+        }
     }' ezvps)"
 if [[ -n "$bad_curl" ]]; then
     bad "ezvps: curl/wget outside xui_fetch_installer/xui_probe/ngx_fetch_key/acme_fetch_script/lc_fetch_installer/l2tp_fetch_installer:"
@@ -84,14 +91,18 @@ if [[ -n "$bad_curl" ]]; then
 fi
 bad_git="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
-    fn != "" {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
-        o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+    {
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         if ($0 !~ /^[[:space:]]*#/ && $0 ~ /[[:space:]](fetch|clone|pull|ls-remote|submodule)[[:space:]]/ && $0 ~ /"\$\{g\[@\]\}"|git[[:space:]]+-/) {
             if (fn != "lc_fetch_source()" && fn != "upd_fetch_latest()") print NR": "$0
         }
-        depth += o - c
-        if (depth <= 0) { fn=""; depth=0 }
+        if (fn != "") {
+            o=gsub(/\{/, "&", line); c=gsub(/\}/, "&", line)
+            depth += o - c
+            if (depth <= 0) { fn=""; depth=0 }
+        }
     }' ezvps)"
 if [[ -n "$bad_git" ]]; then
     bad "ezvps: git network access outside lc_fetch_source/upd_fetch_latest:"
@@ -105,13 +116,18 @@ done
 bad_inst_curl="$(awk '
     /^[A-Za-z_0-9]+\(\)[[:space:]]*\{/ { fn=$1; sub(/\(.*/, "()", fn); depth=0 }
     {
-        line=$0; sub(/(^|[[:space:]])#.*/, "", line)
+        line=$0
+        gsub(/'"'"'[^'"'"']*'"'"'/, "", line); gsub(/"[^"]*"/, "", line)
+        sub(/(^|[[:space:]])#.*/, "", line)
         # A presence check (command -v curl) and a package name (pkgs+=(curl))
         # are not downloads; strip them before testing for an invocation.
-        check = line
+        # Derive check from raw $0 (comments stripped) so quoted curl/wget
+        # calls (bash -c "curl ...", eval '\''curl ...'\'', "curl") are caught,
+        # while keeping quote-stripped line exclusively for brace counting.
+        check=$0; sub(/(^|[[:space:]])#.*/, "", check)
         gsub(/command -v (curl|wget)/, "", check)
         gsub(/pkgs\+=\((curl|wget)\)/, "", check)
-        if (check ~ /(^|[[:space:]($`";|&])(curl|wget)([[:space:];|&)]|$)/) {
+        if (check ~ /(^|[[:space:]($`"'"'"';|&])(curl|wget)([[:space:];|&)"`"'"'"']|$)/) {
             if (fn != "fetch_ezvps()") print NR": "$0
         }
         if (fn != "") {
@@ -162,6 +178,17 @@ if ! grep -qE '^LC_BACKPACK_REPO="AminMGMT/BackPack"$' ezvps ||
     ! grep -qE '^LC_LAZYPORTS_SHA256_ARM64="[0-9a-f]{64}"$' ezvps; then
     bad "ezvps: the Backpack/ctunnel/Lazyports pins (repo, tag or commit, sha256 per architecture for Lazyports) are missing or malformed"
 fi
+# easyl2tp: the installer is pinned to a full commit plus a SHA-256, and the
+# URL is built from the pin, never a branch.
+if ! grep -qE '^L2TP_UPSTREAM="hesamhanari/easyl2tp"$' ezvps ||
+    ! grep -qE '^L2TP_PINNED_COMMIT="[0-9a-f]{40}"$' ezvps ||
+    ! grep -qE '^L2TP_INSTALLER_SHA256="[0-9a-f]{64}"$' ezvps; then
+    bad "ezvps: the easyl2tp pin (L2TP_UPSTREAM, L2TP_PINNED_COMMIT, L2TP_INSTALLER_SHA256) is missing or malformed"
+fi
+# shellcheck disable=SC2016 # the literal ${...} text of the URL line in ezvps
+if ! grep -qF 'L2TP_INSTALLER_URL="https://raw.githubusercontent.com/${L2TP_UPSTREAM}/${L2TP_PINNED_COMMIT}/install.sh"' ezvps; then
+    bad "ezvps: the easyl2tp installer URL must be built from the pinned commit"
+fi
 # shellcheck disable=SC2016 # the literal ${...} text of the URL lines in ezvps
 if ! grep -qF 'LC_URL="https://raw.githubusercontent.com/${LC_BACKPACK_REPO}/${LC_BACKPACK_TAG}/install.sh"' ezvps ||
     ! grep -qF 'LC_URL="https://github.com/${LC_LAZYPORTS_REPO}/releases/download/${LC_LAZYPORTS_TAG}"' ezvps ||
@@ -206,7 +233,7 @@ if ! grep -qE '^FW_BACKENDS=\(ufw firewalld nftables iptables\)' ezvps; then
     bad "ezvps: the firewall detection order must be ufw, firewalld, nftables, iptables (SPEC 6.9)"
 fi
 # Backup, Check For Updates and Uninstall (ezvps itself): nothing is downloaded except through git
-# with the user's own authentication (the repository is private), nothing is removed recursively
+# from the repository recorded in install.state (with the user's own authentication when needed), nothing is removed recursively
 # except this run's own discarded backup and the update's temp directory, Uninstall removes only the
 # script and the *.state files and touches no other tool, and no private key is ever printed.
 ezb_code="$(awk '/^(ezb_[a-z_]+|upd_[a-z_]+|module_uninstall)\(\) \{/ {on=1} on {print} /^}/ {on=0}' ezvps | grep -vE '^[[:space:]]*#')"
@@ -214,7 +241,7 @@ if [[ -z "$ezb_code" ]]; then
     bad "ezvps: the Backup / Check For Updates / Uninstall code (ezb_*, upd_*, module_uninstall) is missing"
 fi
 if grep -qE 'curl|wget|raw\.githubusercontent|get\.acme\.sh|http://' <<<"$ezb_code"; then
-    bad "ezvps: Backup, Check For Updates and Uninstall must not download anything (the repository is private: git with the user's own authentication only)"
+    bad "ezvps: Backup, Check For Updates and Uninstall must not download anything (git against the repository recorded in install.state only)"
 fi
 if [[ "$(grep -c 'rm -rf' <<<"$ezb_code")" != 2 ]]; then
     bad "ezvps: rm -rf is allowed only for a discarded incomplete backup and the update temp directory"

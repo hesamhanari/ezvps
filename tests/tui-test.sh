@@ -46,6 +46,9 @@ def run(rows, keys, wait=0.45, cols=80, first_wait=1.5, env=None, script=None, a
         os.close(master); os.close(slave)
         os.environ["TERM"] = "xterm-256color"
         os.environ["LANG"] = "C.UTF-8"
+        # The TUI tests must also pass for a non-root user on any distro.
+        os.environ["EZVPS_ALLOW_NONROOT"] = "1"
+        os.environ["EZVPS_SKIP_OS_CHECK"] = "1"
         if env:
             os.environ.update(env)
         target = script or EZVPS
@@ -125,9 +128,11 @@ out = run(40, [b"0"], first_wait=3.0)
 check("'0' at the main menu exits at once",
       b"\x1b[?25h" in out and "ezvps closed" in strip_ansi(out))
 
-# 7. Up wraps to Exit; Enter exits cleanly.
+# 7. Up wraps to Exit; Enter exits cleanly. (?25h alone proves nothing:
+# it is printed on every exit path, so require the closing line too.)
 out = run(40, [b"\x1b[A", b"\r"])
-check("Up wraps to Exit and exits", b"\x1b[?25h" in out)
+check("Up wraps to Exit and exits",
+      b"\x1b[?25h" in out and "ezvps closed" in strip_ansi(out))
 
 # 8. q backs out of a submenu.
 out = run(40, [b"2", b"q"])
@@ -260,11 +265,18 @@ txt = strip_ansi(out)
 check("exit animation wipes and closes", b"\x1b[2K" in out and "ezvps closed" in txt)
 out = run(40, [b"q"], env={"EZVPS_NO_ANIM": "1"})
 txt = strip_ansi(out)
-check("EZVPS_NO_ANIM=1: plain exit, no wipe", b"\x1b[2K" not in out and "ezvps closed" not in txt)
+check("EZVPS_NO_ANIM=1: plain exit, no wipe",
+      "Main menu" in txt and b"\x1b[?25h" in out and b"\x1b[2K" not in out and "ezvps closed" not in txt)
 
 # 12. install.sh on a TTY starts ezvps automatically after installing.
-import tempfile
+import atexit, shutil, tempfile
+tmpdirs = []
+def _cleanup_tmpdirs():
+    for d in tmpdirs:
+        shutil.rmtree(d, ignore_errors=True)
+atexit.register(_cleanup_tmpdirs)
 tmpd = tempfile.mkdtemp(prefix="ezvps-tui-test-")
+tmpdirs.append(tmpd)
 inst_env = {
     "EZVPS_ALLOW_NONROOT": "1",
     "EZVPS_SKIP_OS_CHECK": "1",
@@ -288,8 +300,9 @@ check("EZVPS_NO_AUTORUN=1: install.sh does not start ezvps",
 # not running, green = installed and running. Detection is driven into
 # temp dirs via the documented EZVPS_* switches; PATH excludes sbin so
 # the Firewall backend check is deterministic too.
-import shutil, subprocess
+import subprocess
 tmpd = tempfile.mkdtemp(prefix="ezvps-dots-")
+tmpdirs.append(tmpd)
 tools = os.path.join(tmpd, "tools")
 os.makedirs(os.path.join(tools, "bin"))
 os.makedirs(os.path.join(tmpd, "bin"))
@@ -339,6 +352,8 @@ check("status dots: 44-col terminal, nothing wraps", not wide and "\u25cf" in tx
 # 14. The ezvps file itself stays pure ASCII (glyphs are \\u escapes).
 raw = open(EZVPS, "rb").read()
 check("ezvps file is pure ASCII", all(b < 128 for b in raw))
+
+_cleanup_tmpdirs()
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

@@ -729,6 +729,7 @@ module_l2tp() {
     else
         info ""
         info "easyl2tp is not installed."
+        info "Source: https://github.com/${L2TP_UPSTREAM} (pinned commit ${L2TP_PINNED_COMMIT:0:12}, sha256-verified)"
         if ask_yes_no "Install it now?"; then
             l2tp_install && l2tp_launch
         fi

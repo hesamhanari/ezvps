@@ -59,19 +59,21 @@ block on every other supported system)
 - [ ] `ezvps` -> `1` prints `L2TP via ezl2tp is Debian 13 only for now (found
       <System> <version>, <codename>).` and `Nothing was changed.`, then the
       menu returns
-- [ ] no `Launching ezl2tp...` and no git clone instructions, even if an
+- [ ] no `Launching ezl2tp...` and no install prompt, even if an
       `ezl2tp` command exists; nothing was installed (`command -v ezl2tp`
       unchanged)
 - [ ] `ezvps l2tp` prints the same message and exits 0
 
 **3a. ezl2tp NOT installed**
 
-- [ ] `ezvps` -> `1` shows "ezl2tp is not installed" plus git clone instructions
-- [ ] instructions mention the private repo and authentication; no raw download command
-- [ ] after Enter, the menu is shown again; `0` exits with status 0
+- [ ] `ezvps` -> `1` shows "easyl2tp is not installed." plus the pinned
+      `Source:` line and asks `Install it now?`
+- [ ] answering no (Enter) changes nothing; the menu is shown again; `0`
+      exits with status 0
+- [ ] answering yes downloads the pinned easyl2tp installer, verifies it,
+      installs ezl2tp and launches it
 
-**3b. ezl2tp installed** (install it yourself via the git clone route; do not
-script it from ezvps)
+**3b. ezl2tp installed** (via 3a's yes, or easyl2tp's own installer)
 
 - [ ] `ezvps` -> `1` prints `Launching ezl2tp...` and ezl2tp's own menu opens
 - [ ] leaving ezl2tp prints `Returned to ezvps.` and the ezvps menu returns
@@ -704,8 +706,8 @@ and never install one just to test unless you mean to.
 ## 11. Backup, Check For Updates and Uninstall
 
 Needs the throwaway VPS from the earlier sections: `ezvps` installed with `install.sh` from a
-git checkout cloned with **your own authentication** (`gh auth login`, an SSH key or a token typed at git's
-prompt) of the **private** ezvps repository; ideally the 3x-ui, Nginx (with one ezvps-made site, section 6)
+git checkout cloned (with **your own authentication** when needed: `gh auth login`, an SSH key or a token typed at git's
+prompt) of the ezvps repository; ideally the 3x-ui, Nginx (with one ezvps-made site, section 6)
 and Certificates (section 7) sections done, so there is something to back up. Placeholders: `<owner>`,
 `example.com`. Never paste a token into the address you give ezvps.
 
