@@ -31,8 +31,12 @@ def check(name, cond):
 def strip_ansi(b):
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", b.decode("utf-8", "replace"))
 
-def run(rows, keys, wait=0.45, cols=80, first_wait=1.5, env=None, script=None):
+LAST_ENV = b""
+
+def run(rows, keys, wait=0.45, cols=80, first_wait=1.5, env=None, script=None, args=None, burst=False, exec_direct=False):
     """Run ezvps (or `script`) in a PTY of `rows`x`cols`, send `keys`, return output."""
+    global LAST_ENV
+    LAST_ENV = b""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     pid = os.fork()
@@ -44,7 +48,10 @@ def run(rows, keys, wait=0.45, cols=80, first_wait=1.5, env=None, script=None):
         os.environ["LANG"] = "C.UTF-8"
         if env:
             os.environ.update(env)
-        os.execv("/bin/bash", ["bash", script or EZVPS])
+        target = script or EZVPS
+        if exec_direct:
+            os.execvp(target, [target] + (args or []))
+        os.execv("/bin/bash", ["bash", target] + (args or []))
     os.close(slave)
     def read_all(timeout):
         out = b""
@@ -61,11 +68,21 @@ def run(rows, keys, wait=0.45, cols=80, first_wait=1.5, env=None, script=None):
                 out += data
         return out
     out = read_all(first_wait)
-    for k in keys:
-        os.write(master, k)
-        time.sleep(wait)
+    if burst:
+        for k in keys:
+            os.write(master, k)
+            time.sleep(wait)
         out += read_all(0.8)
+    else:
+        for k in keys:
+            os.write(master, k)
+            time.sleep(wait)
+            out += read_all(0.8)
     try:
+        try:
+            LAST_ENV = open(f"/proc/{pid}/environ", "rb").read()
+        except OSError:
+            pass
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     except (ProcessLookupError, ChildProcessError):
@@ -115,6 +132,79 @@ check("Up wraps to Exit and exits", b"\x1b[?25h" in out)
 # 8. q backs out of a submenu.
 out = run(40, [b"2", b"q"])
 check("q backs out of a submenu", "Press Enter to return to the menu" in strip_ansi(out))
+
+# 8b. F5 / Ctrl+Up sequences are drained whole: their digits must not
+# auto-submit a menu item. Enter afterwards still picks item 1 (L2TP).
+out = run(40, [b"\x1b[15~", b"\x1b[1;5A", b"\r"])
+clean = strip_ansi(out)
+check("F5/Ctrl+Up do not submit a menu item",
+      "Install Nginx" not in clean
+      and ("only for now" in clean or "easyl2tp is not installed" in clean))
+
+# 8c. Alt+key is ignored (not treated as bare ESC = exit).
+out = run(40, [b"\x1bx", b"\x1b[B", b"\r"])
+check("Alt+key is ignored, menu still works", "Xray proxy panel" in strip_ansi(out))
+
+# 8d. Under a C locale the banner still renders as block art (the script
+# re-execs once with a UTF-8 locale instead of printing literal \u text).
+out = run(40, [], env={"LANG": "C", "LC_ALL": "C"})
+txt = strip_ansi(out)
+check("C locale: banner art renders, no literal \\u text",
+      "\u2588" in txt and "\\u2588" not in txt)
+
+# 8e. Under en_US.UTF-8, fast bursts (Down+Enter and Down+Down+Enter with
+# <50ms spacing) are not swallowed by LC_COLLATE regex ranges.
+en_env = {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "EZVPS_NO_ANIM": "1"}
+out = run(40, [b"\x1b[B", b"\r"], wait=0.02, burst=True, env=en_env)
+check("en_US.UTF-8 burst (<50ms): Down+Enter opens 3x-ui submenu",
+      "Xray proxy panel" in strip_ansi(out))
+out = run(40, [b"\x1b[B", b"\x1b[B", b"\r"], wait=0.02, burst=True, env=en_env)
+check("en_US.UTF-8 burst (<50ms): Down+Down+Enter opens Backpack submenu",
+      "tool lifecycle" in strip_ansi(out))
+
+# 8f. ESC ESC [ (Alt+F-key / rapid ESC+F5) drains the CSI sequence whole so
+# no parameter digit leaks into the number-jump buffer.
+out = run(40, [b"\x1b[B", b"\x1b\x1b[15~", b"\r"], env={"EZVPS_NO_ANIM": "1"})
+check("ESC ESC [ 1 5 ~ followed by Enter does not jump to item 1",
+      "Xray proxy panel" in strip_ansi(out))
+out = run(40, [b"\x1b\x1b[5~", b"\r"], env={"EZVPS_NO_ANIM": "1"})
+clean = strip_ansi(out)
+check("ESC ESC [ 5 ~ followed by Enter does not jump to item 5",
+      "Install Nginx" not in clean
+      and ("only for now" in clean or "easyl2tp is not installed" in clean))
+out = run(40, [b"2", b"\x1b\x1b[15~", b"0"], env={"EZVPS_NO_ANIM": "1"})
+clean = strip_ansi(out)
+check("ESC ESC [ 1 5 ~ in 6-item submenu does not auto-submit item 1",
+      "Press Enter to continue" not in clean
+      and "Press Enter to return to the menu" in clean)
+
+# 8g. C-locale re-exec gating: NO_COLOR=1 / TERM=dumb / --version / --help
+# skip re-exec on a TTY; symlink/PATH invocation with args still re-execs
+# and preserves arguments.
+import tempfile, shutil
+out = run(40, [], env={"LANG": "C", "LC_ALL": "C", "NO_COLOR": "1", "EZVPS_NO_ANIM": "1"})
+check("C locale + NO_COLOR=1 on TTY: skips re-exec, uses plain menu",
+      b"EZVPS_UTF8_REEXEC=1" not in LAST_ENV and "Select:" in strip_ansi(out))
+out = run(40, [], env={"LANG": "C", "LC_ALL": "C", "TERM": "dumb", "EZVPS_NO_ANIM": "1"})
+check("C locale + TERM=dumb on TTY: skips re-exec, uses plain menu",
+      b"EZVPS_UTF8_REEXEC=1" not in LAST_ENV and "Select:" in strip_ansi(out))
+out = run(40, [], first_wait=0.5, env={"LANG": "C", "LC_ALL": "C"}, args=["--version"])
+check("C locale + --version on TTY: prints version cleanly",
+      "ezvps " in strip_ansi(out) and "\u2588" not in strip_ansi(out))
+out = run(40, [], first_wait=0.5, env={"LANG": "C", "LC_ALL": "C"}, args=["--help"])
+check("C locale + --help on TTY: prints usage cleanly",
+      "Usage:" in strip_ansi(out) and "\u2588" not in strip_ansi(out))
+symd = tempfile.mkdtemp(prefix="ezvps-sym-")
+try:
+    os.symlink(EZVPS, os.path.join(symd, "my-ezvps"))
+    out = run(40, [], env={"LANG": "C", "LC_ALL": "C", "EZVPS_NO_ANIM": "1",
+                           "PATH": symd + ":" + os.environ.get("PATH", "")},
+              script="my-ezvps", args=["menu"], exec_direct=True)
+    txt = strip_ansi(out)
+    check("C locale symlink/PATH with arg: re-execs once and preserves 'menu'",
+          b"EZVPS_UTF8_REEXEC=1" in LAST_ENV and "\u2588" in txt and "Main menu" in txt)
+finally:
+    shutil.rmtree(symd, ignore_errors=True)
 
 # 9. Short terminal (<30 rows) gets the compact banner, no art.
 out = run(24, [])

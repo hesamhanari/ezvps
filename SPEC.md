@@ -1957,6 +1957,7 @@ Defaults are the real paths; none of these relax a check on a real server.
 | `EZVPS_TOOL_PREFIX` | ezvps (Backpack, ctunnel, Lazyports, Uninstall report) | install prefix of the tools (default `/usr/local`: binaries in `<prefix>/bin`, ctunnel's man page in `<prefix>/share/man/man1`; also passed to `make` as `PREFIX`) |
 | `EZVPS_BACKPACK_CONF_DIR` | ezvps (Backpack) | Backpack's config directory, backed up before changes (default `/etc/backpack`) |
 | `EZVPS_NO_PAUSE=1` | ezvps | do not wait for Enter |
+| `EZVPS_UTF8_REEXEC=1` | ezvps | set by ezvps itself on the one re-exec it does for interactive TUI runs when the locale is not UTF-8 (the TUI glyphs are `$'\uXXXX'` escapes); prevents a re-exec loop |
 
 ## 8. Tests
 

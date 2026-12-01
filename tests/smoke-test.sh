@@ -149,6 +149,16 @@ check "failure status is reported" contains "$OUT" "exited with status 3"
 check "ezvps still returns to the menu" contains "$OUT" "Returned to ezvps."
 check "ezvps still exits 0" equals "$RC" 0
 
+echo "== L2TP: ezl2tp killed by SIGINT (Ctrl-C) does not kill ezvps"
+SIGINT_BIN="$WORK/sigint-bin"
+cp -a "$STUB_BIN" "$SIGINT_BIN"
+printf '#!/bin/sh\nkill -INT "$PPID"\nkill -INT $$\n' >"$SIGINT_BIN/ezl2tp"
+chmod +x "$SIGINT_BIN/ezl2tp"
+run_ezvps "$SIGINT_BIN" "1\n\n0\n"
+check "ezl2tp killed by SIGINT: ezvps survives and returns" contains "$OUT" "Returned to ezvps."
+check "ezl2tp killed by SIGINT: menu is shown again" at_least_menus "$OUT" 2
+check "ezl2tp killed by SIGINT: exit status 0" equals "$RC" 0
+
 echo "== L2TP: ezl2tp missing"
 run_ezvps "$EMPTY_BIN" "1\n\n0\n"
 check "says easyl2tp is not installed" contains "$OUT" "easyl2tp is not installed"
@@ -7125,6 +7135,13 @@ check "update (identical script, unknown commit): the record has commit and sour
 check "update (identical script, unknown commit): no backup, no question" bash -c '[[ "$1" == 0 && "$2" != *"Update available"* ]]' _ "$(bk_n)" "$OUT"
 run_bk "$BKBIN" "1\n0\n" update
 check "update (identical script): the next check says up to date" contains "$OUT" "Up to date"
+bk_new
+cp "$D/main/ezvps" "$D/bin/ezvps"
+chmod 755 "$D/bin/ezvps"
+rm -f "$D/state/install.state"
+run_bk "$BKBIN" "1\n${BK_SRC_HTTPS}\n0\n" update
+check "check (identical script, unknown commit): says the record does not name it yet" contains "$OUT" "The install record does not name this commit yet"
+check "check (identical script, unknown commit): install.state is not written" test ! -e "$D/state/install.state"
 bk_new
 BK_EXTRA=(EZVPS_BACKUP_DIR="$D/afile/sub")
 printf 'x\n' >"$D/afile"
