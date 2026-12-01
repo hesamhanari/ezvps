@@ -74,6 +74,19 @@ tui_interactive() {
     [[ -t 0 && -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]
 }
 
+# The glyphs below are $'\uXXXX' escapes, which bash expands to the locale
+# charset at startup; under a C/POSIX locale they stay literal "\u2588"
+# text and garble the menu. On an interactive TUI run, re-exec once with a
+# UTF-8 locale in that case (assigning LC_ALL mid-script does not change the
+# expansion). Non-terminal, NO_COLOR, TERM=dumb, and help/version runs never
+# print the glyphs, so they skip this.
+if tui_interactive && [[ -f "$0" && $'\u2588' == '\u2588' && -z "${EZVPS_UTF8_REEXEC:-}" ]]; then
+    case "${1:-}" in
+        -h | --help | help | -V | --version | version) ;;
+        *) EZVPS_UTF8_REEXEC=1 LC_ALL=C.UTF-8 exec "$BASH" "$0" "$@" ;;
+    esac
+fi
+
 # TUI glyphs as \u escapes, so this file stays pure ASCII: literal Unicode
 # was once mangled into '?' by a commit pipeline, and the whole banner
 # rendered as question marks. Never paste a literal glyph into this file.
@@ -354,7 +367,7 @@ TUI_CHOICE=""
 tui_select() {
     local prompt="$1" zero_label="$2"
     shift 2
-    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key rest
+    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key seq b _o=0
     local dots=() dot dcol
     TUI_CHOICE=""
     # Status dots (main menu only): the caller fills TUI_DOTS with one
@@ -447,8 +460,30 @@ tui_select() {
         }
 
         if [[ "$key" == $'\x1b' ]]; then
-            read -rsn2 -t 0.1 rest || rest=""
-            case "$rest" in
+            # Escape sequence: read the next byte; a bare ESC (nothing
+            # follows within the timeout) means Back. CSI/SS3 sequences
+            # ([... / O...) are drained to their final byte (ASCII 64..126,
+            # checked without locale-dependent regex ranges) so leftover
+            # digits from F-keys or modified arrows can never be read as
+            # menu digits. An ESC-prefixed CSI/SS3 (ESC ESC [ / ESC ESC O)
+            # is drained the same way. Alt+key (ESC + one other byte) is ignored.
+            seq=""
+            if IFS= read -rsn1 -t 0.1 b; then
+                seq="$b"
+                if [[ "$b" == $'\x1b' ]] && IFS= read -rsn1 -t 0.05 b; then
+                    seq+="$b"
+                fi
+                if [[ "$b" == "[" || "$b" == "O" ]]; then
+                    while IFS= read -rsn1 -t 0.05 b; do
+                        seq+="$b"
+                        if [[ -n "$b" ]]; then
+                            printf -v _o '%d' "'$b" 2>/dev/null || _o=0
+                            ((_o >= 64 && _o <= 126)) && break
+                        fi
+                    done
+                fi
+            fi
+            case "$seq" in
                 "[A" | "OA")
                     buf=""
                     idx=$(((idx - 1 + total) % total))
@@ -630,8 +665,10 @@ l2tp_install() {
     require_cmds sha256sum || return 1
     l2tp_fetch_installer || return 1
     info "Running the easyl2tp installer..."
+    trap ':' INT
     bash "${L2TP_TMP_DIR}/install.sh"
     rc=$?
+    trap - INT
     l2tp_cleanup_tmp
     if ((rc != 0)); then
         err "easyl2tp installer exited with status ${rc}."
@@ -649,8 +686,11 @@ l2tp_launch() {
     local rc
     info ""
     info "Launching ezl2tp..."
+    # Ctrl-C in ezl2tp must return to the ezvps menu, not kill ezvps.
+    trap ':' INT
     ezl2tp
     rc=$?
+    trap - INT
     info ""
     if ((rc != 0)); then
         warn "ezl2tp exited with status ${rc}."
@@ -1048,7 +1088,7 @@ ensure_cmd() {
         info "Cancelled. Nothing was changed."
         return 1
     }
-    apt-get update -q && apt-get install -y -q "$pkg"
+    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$pkg"
     if ! have_cmd "$cmd"; then
         err "${cmd} is still not available; cannot continue."
         return 1
@@ -1752,8 +1792,21 @@ ngx_reload() {
 
 # backup_file <src> <label>: copy to /var/backups/ezvps/<label>.<timestamp>.<pid>
 # (dir mode 700). Sets BACKUP_FILE_PATH. Non-zero (and a message) on failure.
+# backup_unique_dest <base>: prints <base>, or <base>-02, -03, ... the first
+# name that does not exist yet, so two backups in the same second (same PID)
+# never clobber each other. Fails after -99.
+backup_unique_dest() {
+    local dest="$1" n=1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+        n=$((n + 1))
+        ((n > 99)) && return 1
+        printf -v dest '%s-%02d' "$1" "$n"
+    done
+    printf '%s' "$dest"
+}
+
 backup_file() {
-    local base stamp dest n=1
+    local base stamp dest
     BACKUP_FILE_PATH=""
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE"; }; then
         err "Cannot create backup directory ${NGX_BACKUP_BASE}; aborting before any change."
@@ -1761,15 +1814,10 @@ backup_file() {
     fi
     stamp="$(date +%Y%m%d-%H%M%S)"
     base="${NGX_BACKUP_BASE}/${2}.${stamp}.$$"
-    dest="$base"
-    while [[ -e "$dest" || -L "$dest" ]]; do
-        n=$((n + 1))
-        if ((n > 99)); then
-            err "Too many backups in the same second for ${2}; aborting before any change."
-            return 1
-        fi
-        printf -v dest '%s-%02d' "$base" "$n"
-    done
+    dest="$(backup_unique_dest "$base")" || {
+        err "Too many backups in the same second for ${2}; aborting before any change."
+        return 1
+    }
     if [[ -d "$1" && ! -L "$1" ]]; then
         if ! { mkdir -m 700 -- "$dest" && cp -a -- "$1/." "$dest/"; }; then
             rm -rf -- "$dest" 2>/dev/null
@@ -2774,7 +2822,10 @@ ngx_strip_line() {
 ngx_scan_conf() {
     local line code trimmed depth=0 http_in=0 pre o c
     NGX_HAS_HTTP=0 NGX_HAS_INCLUDE=0 NGX_INSERTED=0
-    [[ -n "${2:-}" ]] && : >"$2"
+    [[ -r "$1" ]] || return 1
+    if [[ -n "${2:-}" ]]; then
+        : >"$2" || return 1
+    fi
     while IFS= read -r line || [[ -n "$line" ]]; do
         code="$(ngx_strip_line "$line")"
         trimmed="${code#"${code%%[![:space:]]*}"}"
@@ -2789,22 +2840,24 @@ ngx_scan_conf() {
                 NGX_HAS_INCLUDE=1
             elif [[ "$trimmed" == "}" && -n "${2:-}" && $NGX_INSERTED -eq 0 ]]; then
                 printf '%s\n' "    # added by ezvps: per-domain sites live in conf.d" \
-                    "    include ${NGX_CONFD}/*.conf;" >>"$2"
+                    "    include ${NGX_CONFD}/*.conf;" >>"$2" || return 1
                 NGX_INSERTED=1
             fi
         fi
-        [[ -n "${2:-}" ]] && printf '%s\n' "$line" >>"$2"
+        if [[ -n "${2:-}" ]]; then
+            printf '%s\n' "$line" >>"$2" || return 1
+        fi
         o="${code//[^\{]/}"
         c="${code//[^\}]/}"
         depth=$((depth + ${#o} - ${#c}))
-        ((depth < http_in)) && http_in=0
-    done <"$1"
+        if ((depth < http_in)); then http_in=0; fi
+    done <"$1" || return 1
     return 0
 }
 
 ngx_has_confd_include() {
     [[ -r "$NGX_CONF" ]] || return 1
-    ngx_scan_conf "$NGX_CONF"
+    ngx_scan_conf "$NGX_CONF" || return 1
     ((NGX_HAS_INCLUDE == 1))
 }
 
@@ -2828,7 +2881,18 @@ ngx_ensure_confd_include() {
     backup_file "$NGX_CONF" "nginx.conf" || return 1
     bk="$BACKUP_FILE_PATH"
     tmp="${NGX_DIR}/.nginx.conf.ezvps-tmp.$$"
-    ngx_scan_conf "$NGX_CONF" "$tmp"
+    # Seed the temp file with the live config so the atomic mv below keeps
+    # its mode and owner; the scan truncates and rewrites the content.
+    if ! cp -p "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not create a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
+    if ! ngx_scan_conf "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not write a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
     if ((NGX_INSERTED == 0)); then
         rm -f "$tmp"
         if ((NGX_HAS_HTTP == 0)); then
@@ -2839,13 +2903,11 @@ ngx_ensure_confd_include() {
         err "    include ${NGX_CONFD}/*.conf;"
         return 1
     fi
-    if ! cp "$tmp" "$NGX_CONF"; then
+    if ! mv -f "$tmp" "$NGX_CONF"; then
         rm -f "$tmp"
-        cp -a "$bk" "$NGX_CONF" 2>/dev/null
         err "Could not write ${NGX_CONF}; the original was kept (backup: ${bk})."
         return 1
     fi
-    rm -f "$tmp"
     if ! ngx_config_test; then
         err "The nginx config test FAILED after adding the conf.d include; nginx was NOT reloaded."
         ngx_print_test_output
@@ -2897,7 +2959,8 @@ ngx_has_upgrade_map() {
 ngx_scan_map() {
     local line code trimmed depth=0 http_in=0 pre o c
     NGX_HAS_HTTP=0 NGX_INSERTED=0
-    : >"$2"
+    [[ -r "$1" ]] || return 1
+    : >"$2" || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         code="$(ngx_strip_line "$line")"
         trimmed="${code#"${code%%[![:space:]]*}"}"
@@ -2915,16 +2978,16 @@ ngx_scan_map() {
                     '    map $http_upgrade $connection_upgrade {' \
                     "        default upgrade;" \
                     "        ''      close;" \
-                    "    }" >>"$2"
+                    "    }" >>"$2" || return 1
                 NGX_INSERTED=1
             fi
         fi
-        printf '%s\n' "$line" >>"$2"
+        printf '%s\n' "$line" >>"$2" || return 1
         o="${code//[^\{]/}"
         c="${code//[^\}]/}"
         depth=$((depth + ${#o} - ${#c}))
-        ((depth < http_in)) && http_in=0
-    done <"$1"
+        if ((depth < http_in)); then http_in=0; fi
+    done <"$1" || return 1
     return 0
 }
 
@@ -2947,7 +3010,18 @@ ngx_ensure_upgrade_map() {
     backup_file "$NGX_CONF" "nginx.conf-map" || return 1
     bk="$BACKUP_FILE_PATH"
     tmp="${NGX_DIR}/.nginx.conf.ezvps-map-tmp.$$"
-    ngx_scan_map "$NGX_CONF" "$tmp"
+    # Seed the temp file with the live config so the atomic mv below keeps
+    # its mode and owner; the scan truncates and rewrites the content.
+    if ! cp -p "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not create a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
+    if ! ngx_scan_map "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not write a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
     if ((NGX_INSERTED == 0)); then
         rm -f "$tmp"
         if ((NGX_HAS_HTTP == 0)); then
@@ -2959,13 +3033,11 @@ ngx_ensure_upgrade_map() {
         err '    map $http_upgrade $connection_upgrade { default upgrade; '"''"' close; }'
         return 1
     fi
-    if ! cp "$tmp" "$NGX_CONF"; then
+    if ! mv -f "$tmp" "$NGX_CONF"; then
         rm -f "$tmp"
-        cp -a "$bk" "$NGX_CONF" 2>/dev/null
         err "Could not write ${NGX_CONF}; the original was kept (backup: ${bk})."
         return 1
     fi
-    rm -f "$tmp"
     if ! ngx_config_test; then
         err "The nginx config test FAILED after adding the connection map; nginx was NOT reloaded."
         ngx_print_test_output
@@ -3220,7 +3292,7 @@ ngx_add_site() {
     fi
 
     if [[ -e "$f" || -L "$f" ]]; then
-        if [[ ! -f "$f" ]]; then
+        if [[ ! -f "$f" || -L "$f" ]]; then
             err "${f} exists but is not a regular file. Nothing was changed."
             return 0
         fi
@@ -3320,7 +3392,7 @@ ngx_remove_site() {
         info "No site named ${domain} in ${NGX_CONFD}. Nothing was changed."
         return 0
     fi
-    if [[ ! -f "$f" ]]; then
+    if [[ ! -f "$f" || -L "$f" ]]; then
         err "${f} is not a regular file; ezvps will not remove it. Nothing was changed."
         return 0
     fi
@@ -3538,7 +3610,10 @@ cert_backup_crontab() {
     have_cmd crontab || return 0
     out="$(crontab -l 2>/dev/null)" || out=""
     [[ -n "$out" ]] || return 0
-    dest="${NGX_BACKUP_BASE}/crontab-root.$(date +%Y%m%d-%H%M%S).$$"
+    dest="$(backup_unique_dest "${NGX_BACKUP_BASE}/crontab-root.$(date +%Y%m%d-%H%M%S).$$")" || {
+        err "Backup of the current crontab failed; aborting before any change."
+        return 1
+    }
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE" && printf '%s\n' "$out" >"$dest" && chmod 600 "$dest"; }; then
         err "Backup of the current crontab to ${dest} failed; aborting before any change."
         return 1
@@ -4281,7 +4356,7 @@ lc_ensure_build_tools() {
         info "Cancelled. Nothing was changed."
         return 1
     }
-    apt-get update -q && apt-get install -y -q git make gcc libssl-dev zlib1g-dev
+    apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q git make gcc libssl-dev zlib1g-dev
     for c in git make gcc; do
         if ! have_cmd "$c"; then
             err "${c} is still not available; cannot continue."
@@ -4388,8 +4463,10 @@ lc_run_script() {
         return 1
     fi
     info "Running the ${LC_LABEL} installer (sha256 verified)..."
+    trap ':' INT
     bash "${tmp}/install.sh" </dev/null
     rc=$?
+    trap - INT
     rm -rf "$tmp"; LC_TMP_DIR=""
     if ((rc != 0)); then
         err "The ${LC_LABEL} installer exited with status ${rc}."
@@ -4676,8 +4753,11 @@ lc_launch_menu() {
     info ""
     info "Opening ${LC_LABEL}'s own menu now. ${1}"
     info ""
+    # Ctrl-C in the tool must return to the ezvps menu, not kill ezvps.
+    trap ':' INT
     "$LC_BIN_FOUND"
     rc=$?
+    trap - INT
     info ""
     ((rc != 0)) && warn "${LC_LABEL} exited with status ${rc}."
     info "Returned to ezvps."
@@ -4696,12 +4776,14 @@ lc_run_tool() {
         info "${LC_LABEL} is not installed. Install it first."
         return 0
     fi
+    trap ':' INT
     if [[ "$LC_RUN_INPUT" == "tty" ]]; then
         "$LC_BIN_FOUND" "${LC_RUN_ARGS[@]}"
     else
         "$LC_BIN_FOUND" "${LC_RUN_ARGS[@]}" </dev/null
     fi
     rc=$?
+    trap - INT
     ((rc != 0)) && info "${LC_LABEL} exited with status ${rc}."
     return 0
 }
@@ -5029,7 +5111,7 @@ usr_ensure_sudo_group() {
     usr_group_get sudo && return 0
     warn "There is no 'sudo' group: the sudo package is not installed on this system."
     if have_cmd apt-get && ask_yes_no "Install the sudo package with apt-get now?"; then
-        apt-get update -q && apt-get install -y -q sudo
+        apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q sudo
     fi
     usr_group_get sudo
 }
@@ -5104,7 +5186,11 @@ usr_add() {
     fi
     pw_state="not set (password login is locked)"
     if ask_yes_no "Set a password for '${name}' now? (the system's own passwd prompt asks for it; ezvps never sees it)"; then
-        if passwd -- "$name"; then
+        trap ':' INT
+        passwd -- "$name"
+        rc=$?
+        trap - INT
+        if ((rc == 0)); then
             pw_state="set with passwd"
         else
             warn "passwd did not finish. Set the password later with: passwd ${name}"
@@ -5443,13 +5529,31 @@ ssh_current_session_note() {
     fi
 }
 
-# ssh_users_with_keys: logins whose authorized_keys file exists and is not empty.
+# ssh_users_with_keys: logins that could actually log in with a key: a login
+# shell and an authorized_keys holding at least one real key line (comments
+# and blanks do not count). Root counts only when sshd permits root key
+# login (PermitRootLogin is not "no"); when the effective config cannot be
+# read, root is not counted, so the lockout warning stays.
 ssh_users_with_keys() {
-    local n _pw uid _gid _g home shell c=0
+    local n _pw uid _gid _g home shell c=0 l root_ok=0 prl=""
+    if ssh_eff_load && prl="$(ssh_eff_get permitrootlogin)" && [[ -n "$prl" && "$prl" != "no" ]]; then
+        root_ok=1
+    fi
     while IFS=: read -r n _pw uid _gid _g home shell; do
         [[ -z "$n" || "$n" == \#* || -z "$home" ]] && continue
+        [[ "$uid" == "0" && "$root_ok" == "0" ]] && continue
         usr_login_shell "$shell" || continue
-        [[ -s "$home/.ssh/authorized_keys" ]] && c=$((c + 1))
+        [[ -f "$home/.ssh/authorized_keys" && -r "$home/.ssh/authorized_keys" ]] || continue
+        while IFS= read -r l || [[ -n "$l" ]]; do
+            l="${l#"${l%%[![:space:]]*}"}"
+            [[ -z "$l" || "$l" == \#* ]] && continue
+            case "$l" in
+                "ssh-"* | "ecdsa-"* | "sk-"* | *[[:space:]]"ssh-"* | *[[:space:]]"ecdsa-"* | *[[:space:]]"sk-"*)
+                    c=$((c + 1))
+                    break
+                    ;;
+            esac
+        done <"$home/.ssh/authorized_keys"
     done <"$USR_PASSWD_FILE"
     printf '%s' "$c"
 }
@@ -5748,6 +5852,16 @@ ssh_add_key() {
         info "Nothing was changed."
         return 0
     fi
+    # The key prompt above gave a window to swap .ssh or authorized_keys for a
+    # symlink; check again before reading authorized_keys.
+    if [[ -L "$sshdir" || -L "$ak" ]]; then
+        err "${sshdir} or its authorized_keys is a symbolic link; ezvps will not follow it. Nothing was changed."
+        return 0
+    fi
+    if [[ -e "$sshdir" && ! -d "$sshdir" ]] || [[ -e "$ak" && ! -f "$ak" ]]; then
+        err "${sshdir} or ${ak} is not a regular directory/file. Nothing was changed."
+        return 0
+    fi
     [[ -f "$ak" ]] && existing=1
     if ((existing)) && ssh_key_present "$ak" "$SSH_KEY_TYPE" "$SSH_KEY_BLOB"; then
         info "This key is already in ${ak}. Nothing to do."
@@ -5762,6 +5876,18 @@ ssh_add_key() {
         info "Cancelled. Nothing was changed."
         return 0
     }
+    # The prompts above gave a window to swap .ssh or authorized_keys for a
+    # symlink; check again before writing anything.
+    if [[ -L "$sshdir" || -L "$ak" ]]; then
+        err "${sshdir} or its authorized_keys is a symbolic link; ezvps will not follow it. Nothing was changed."
+        return 0
+    fi
+    if [[ -e "$sshdir" && ! -d "$sshdir" ]] || [[ -e "$ak" && ! -f "$ak" ]]; then
+        err "${sshdir} or ${ak} is not a regular directory/file. Nothing was changed."
+        return 0
+    fi
+    existing=0
+    [[ -f "$ak" ]] && existing=1
     if [[ ! -d "$sshdir" ]]; then
         mkdir -p "$sshdir" || {
             err "Cannot create ${sshdir}. Nothing was changed."
@@ -5774,6 +5900,7 @@ ssh_add_key() {
         bk="$BACKUP_FILE_PATH"
     fi
     tmp="$(mktemp "${sshdir}/.ezvps-ak.XXXXXX")" || {
+        ((made_dir)) && rmdir "$sshdir" 2>/dev/null
         err "Cannot create a temporary file in ${sshdir}. Nothing was changed."
         return 0
     }
@@ -5785,8 +5912,11 @@ ssh_add_key() {
         fi
         printf '%s\n' "$key"
     } >"$tmp"
-    if ! { chmod 700 "$sshdir" && chmod 600 "$tmp" && mv -f "$tmp" "$ak" && chown "${USR_UID}:${USR_GID}" "$sshdir" "$ak"; }; then
+    # Own the temp file and .ssh before the rename, so mv -f is the single
+    # commit step and authorized_keys is never left with the wrong owner.
+    if ! { chmod 600 "$tmp" && chown "${USR_UID}:${USR_GID}" "$tmp" && chmod 700 "$sshdir" && chown "${USR_UID}:${USR_GID}" "$sshdir" && mv -f "$tmp" "$ak"; }; then
         rm -f "$tmp"
+        ((made_dir)) && rmdir "$sshdir" 2>/dev/null
         err "Could not set up ${ak} with the right owner and permissions. Check it by hand; sshd ignores keys files with wrong ownership."
         return 0
     fi
@@ -6287,16 +6417,22 @@ fw_firewalld_add() { # fw_firewalld_add <port> <proto>  (zone: FW_ADD_GROUP)
 
 # fw_nft_fields <rule text>: fills FW_P_*
 fw_nft_fields() {
-    local body="$1" toks tok ptxt re_port re_src re_icmp
+    local body="$1" toks tok ptxt op re_port re_port_eq re_src re_src_eq re_src_rel re_icmp
     FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
     re_port='(tcp|udp|sctp|dccp) dport (\{[^}]*\}|[^ ]+)'
+    re_port_eq='(tcp|udp|sctp|dccp) dport == (\{[^}]*\}|[^ ]+)'
     re_src='(ip|ip6) saddr (\{[^}]*\}|[^ ]+)'
+    re_src_eq='(ip|ip6) saddr == (\{[^}]*\}|[^ ]+)'
+    re_src_rel='(ip|ip6) saddr (!=|<=|>=|<|>) (\{[^}]*\}|[^ ]+)'
     re_icmp='(^| )(icmp|icmpv6) '
     read -ra toks <<<"$body"
     for tok in "${toks[@]}"; do
         case "$tok" in accept | drop | reject | queue | return | continue | jump | goto) FW_P_ACTION="$tok" ;; esac
     done
-    if [[ "$body" =~ $re_port ]]; then
+    # An explicit "==" names the port in the next token. A relational
+    # operator (!=, <, >, ...) is not a positive cover: the rule matches
+    # everything except the named value, so no port is recorded.
+    if [[ "$body" =~ $re_port_eq ]]; then
         FW_P_PROTO="${BASH_REMATCH[1]}"
         ptxt="${BASH_REMATCH[2]}"
         ptxt="${ptxt#\{}"
@@ -6304,14 +6440,43 @@ fw_nft_fields() {
         ptxt="${ptxt//[[:space:]]/}"
         FW_P_PORT="$ptxt"
         [[ "$ptxt" =~ ^[0-9][0-9,-]*$ ]] && FW_P_COVER="${ptxt//-/:}/${FW_P_PROTO}"
+    elif [[ "$body" =~ $re_port ]]; then
+        FW_P_PROTO="${BASH_REMATCH[1]}"
+        ptxt="${BASH_REMATCH[2]}"
+        case "$ptxt" in
+            "!=" | "<" | ">" | "<=" | ">=") ;;
+            *)
+                ptxt="${ptxt#\{}"
+                ptxt="${ptxt%\}}"
+                ptxt="${ptxt//[[:space:]]/}"
+                FW_P_PORT="$ptxt"
+                [[ "$ptxt" =~ ^[0-9][0-9,-]*$ ]] && FW_P_COVER="${ptxt//-/:}/${FW_P_PROTO}"
+                ;;
+        esac
     elif [[ "$body" =~ $re_icmp ]]; then
         FW_P_PROTO="${BASH_REMATCH[2]}"
     fi
-    if [[ "$body" =~ $re_src ]]; then
+    if [[ "$body" =~ $re_src_eq ]]; then
         ptxt="${BASH_REMATCH[2]}"
         ptxt="${ptxt#\{}"
         ptxt="${ptxt%\}}"
         FW_P_SRC="${ptxt//[[:space:]]/}"
+    elif [[ "$body" =~ $re_src_rel ]]; then
+        op="${BASH_REMATCH[2]}"
+        ptxt="${BASH_REMATCH[3]}"
+        ptxt="${ptxt#\{}"
+        ptxt="${ptxt%\}}"
+        FW_P_SRC="${op}${ptxt//[[:space:]]/}"
+    elif [[ "$body" =~ $re_src ]]; then
+        ptxt="${BASH_REMATCH[2]}"
+        case "$ptxt" in
+            "!=" | "<" | ">" | "<=" | ">=") FW_P_SRC="$ptxt" ;;
+            *)
+                ptxt="${ptxt#\{}"
+                ptxt="${ptxt%\}}"
+                FW_P_SRC="${ptxt//[[:space:]]/}"
+                ;;
+        esac
     fi
     return 0
 }
@@ -6424,9 +6589,9 @@ fw_iptables_load() {
         return 1
     fi
     FW_RULES_TEXT="$FW_OUT"
-    re_p=' -p ([a-z0-9]+)'
-    re_dport=' --dports? ([0-9:,]+)'
-    re_s=' -s ([^ ]+)'
+    re_p=' (! )?-p ([a-z0-9]+)'
+    re_dport=' (! )?--dports? ([0-9:,]+)'
+    re_s=' (! )?-s ([^ ]+)'
     re_j=' -j ([^ ]+)'
     re_g=' -g ([^ ]+)'
     while IFS= read -r l; do
@@ -6435,13 +6600,25 @@ fw_iptables_load() {
             "-A INPUT "*)
                 n=$((n + 1))
                 FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
-                [[ "$l" =~ $re_p ]] && FW_P_PROTO="${BASH_REMATCH[1]}"
-                if [[ "$l" =~ $re_dport ]]; then
-                    FW_P_PORT="${BASH_REMATCH[1]}"
+                # Negated matches (! -p, ! --dport) are not positive
+                # covers: the rule matches everything EXCEPT the named value.
+                # Negated ! -s records !<src> so List rules shows the
+                # restriction and fw_src_open does not treat it as open.
+                if [[ "$l" =~ $re_p && -z "${BASH_REMATCH[1]}" ]]; then
+                    FW_P_PROTO="${BASH_REMATCH[2]}"
+                fi
+                if [[ "$l" =~ $re_dport && -z "${BASH_REMATCH[1]}" ]]; then
+                    FW_P_PORT="${BASH_REMATCH[2]}"
                     FW_P_COVER="${FW_P_PORT}"
                     [[ "$FW_P_PROTO" == tcp || "$FW_P_PROTO" == udp ]] && FW_P_COVER="${FW_P_PORT}/${FW_P_PROTO}"
                 fi
-                [[ "$l" =~ $re_s ]] && FW_P_SRC="${BASH_REMATCH[1]}"
+                if [[ "$l" =~ $re_s ]]; then
+                    if [[ -n "${BASH_REMATCH[1]}" ]]; then
+                        FW_P_SRC="!${BASH_REMATCH[2]}"
+                    else
+                        FW_P_SRC="${BASH_REMATCH[2]}"
+                    fi
+                fi
                 if [[ "$l" =~ $re_j ]]; then
                     t="${BASH_REMATCH[1]}"
                     case "$t" in ACCEPT | DROP | REJECT | RETURN) FW_P_ACTION="${t,,}" ;; *) FW_P_ACTION="$t" ;; esac
@@ -6703,7 +6880,10 @@ fw_change_preflight() {
 # A text copy of the rule listing the backend reported, for reference before a change.
 fw_backup_rules() {
     local dest
-    dest="${NGX_BACKUP_BASE}/firewall-${FW_BACKEND}.$(date +%Y%m%d-%H%M%S).$$"
+    dest="$(backup_unique_dest "${NGX_BACKUP_BASE}/firewall-${FW_BACKEND}.$(date +%Y%m%d-%H%M%S).$$")" || {
+        err "Could not save the current rules; stopping before any change."
+        return 1
+    }
     if ! { mkdir -p "$NGX_BACKUP_BASE" && chmod 700 "$NGX_BACKUP_BASE" && printf '%s\n' "$FW_RULES_TEXT" >"$dest" && chmod 600 "$dest"; }; then
         err "Could not save the current rules to ${dest}; stopping before any change."
         return 1
@@ -7128,7 +7308,8 @@ ezb_same_tree() {
 # owner kept. A target that did not exist is remembered in EZB_NEW for a rollback.
 ezb_put_file() {
     local tmp
-    [[ -e "$2" || -L "$2" ]] || EZB_NEW+=("$2")
+    [[ -L "$2" ]] && return 1
+    [[ -e "$2" ]] || EZB_NEW+=("$2")
     tmp="$(mktemp "${2%/*}/.ezb.XXXXXX")" || return 1
     if cp -p -- "$1" "$tmp" && mv -f -- "$tmp" "$2"; then
         return 0
@@ -7150,7 +7331,7 @@ ezb_site_managed() {
 ezb_find_sites() { # fills EZB_SITES with the paths of the ezvps-made sites in conf.d
     local f
     EZB_SITES=()
-    [[ -d "$NGX_CONFD" ]] || return 0
+    [[ -d "$NGX_CONFD" && ! -L "$NGX_CONFD" ]] || return 0
     for f in "$NGX_CONFD"/*.conf; do
         [[ -e "$f" || -L "$f" ]] || continue
         ezb_site_managed "$f" && EZB_SITES+=("$f")
@@ -7247,7 +7428,7 @@ ezb_fill() {
         cmp -s -- "$EZB_BIN" "$d/bin/ezvps" || return 1
         EZB_C_SCRIPT=1
     fi
-    if [[ -d "$EZB_STATE_DIR" ]]; then
+    if [[ -d "$EZB_STATE_DIR" && ! -L "$EZB_STATE_DIR" ]]; then
         EZB_C_STATE="$(ezb_count_files "$EZB_STATE_DIR")"
         if ((EZB_C_STATE > 0)); then
             mkdir -m 700 -- "$d/state" && cp -a -- "$EZB_STATE_DIR/." "$d/state/" && chmod 700 -- "$d/state" || return 1
@@ -7443,12 +7624,35 @@ ezb_list_cmd() {
 ezb_validate_backup() {
     local d="$1" e name f bad=0 out
     EZB_V_SCRIPT=0 EZB_V_STATE=() EZB_V_SITES=() EZB_V_CERTS=()
+    if [[ ! -f "$d/MANIFEST" || -L "$d/MANIFEST" ]]; then
+        err "Unexpected entry MANIFEST in this backup."
+        return 1
+    fi
     if [[ "$(ezb_manifest_get "$d" format)" != "1" ]]; then
         err "${d}: unknown backup format."
         return 1
     fi
+    # Nothing but the five known entries may sit at the top level.
+    for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+        [[ -e "$e" || -L "$e" ]] || continue
+        name="${e##*/}"
+        case "$name" in
+            MANIFEST|bin|state|nginx-sites|certs) ;;
+            *)
+                err "Unexpected entry ${name} in this backup."
+                bad=1
+                ;;
+        esac
+    done
     if [[ -e "$d/bin" || -L "$d/bin" ]]; then
         if [[ -d "$d/bin" && ! -L "$d/bin" && -f "$d/bin/ezvps" && ! -L "$d/bin/ezvps" ]]; then
+            for e in "$d/bin"/* "$d/bin"/.[!.]* "$d/bin"/..?*; do
+                [[ -e "$e" || -L "$e" ]] || continue
+                if [[ "${e##*/}" != "ezvps" ]]; then
+                    err "Unexpected entry in the bin part of this backup."
+                    bad=1
+                fi
+            done
             if ! out="$(bash -n "$d/bin/ezvps" 2>&1)"; then
                 err "The ezvps script in this backup has a syntax error; it will not be restored: ${out%%$'\n'*}"
                 bad=1
@@ -7468,7 +7672,7 @@ ezb_validate_backup() {
     fi
     if [[ -e "$d/state" || -L "$d/state" ]]; then
         if [[ -d "$d/state" && ! -L "$d/state" ]]; then
-            for e in "$d/state"/* "$d/state"/.[!.]*; do
+            for e in "$d/state"/* "$d/state"/.[!.]* "$d/state"/..?*; do
                 [[ -e "$e" || -L "$e" ]] || continue
                 name="${e##*/}"
                 if [[ -f "$e" && ! -L "$e" && "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
@@ -7485,7 +7689,7 @@ ezb_validate_backup() {
     fi
     if [[ -e "$d/nginx-sites" || -L "$d/nginx-sites" ]]; then
         if [[ -d "$d/nginx-sites" && ! -L "$d/nginx-sites" ]]; then
-            for e in "$d/nginx-sites"/* "$d/nginx-sites"/.[!.]*; do
+            for e in "$d/nginx-sites"/* "$d/nginx-sites"/.[!.]* "$d/nginx-sites"/..?*; do
                 [[ -e "$e" || -L "$e" ]] || continue
                 if ezb_site_managed "$e"; then
                     EZB_V_SITES+=("${e##*/}")
@@ -7501,11 +7705,11 @@ ezb_validate_backup() {
     fi
     if [[ -e "$d/certs" || -L "$d/certs" ]]; then
         if [[ -d "$d/certs" && ! -L "$d/certs" ]]; then
-            for e in "$d/certs"/* "$d/certs"/.[!.]*; do
+            for e in "$d/certs"/* "$d/certs"/.[!.]* "$d/certs"/..?*; do
                 [[ -e "$e" || -L "$e" ]] || continue
                 name="${e##*/}"
                 if [[ -d "$e" && ! -L "$e" ]] && ngx_valid_domain "$name"; then
-                    for f in "$e"/* "$e"/.[!.]*; do
+                    for f in "$e"/* "$e"/.[!.]* "$e"/..?*; do
                         [[ -e "$f" || -L "$f" ]] || continue
                         if [[ ! -f "$f" || -L "$f" || ! "${f##*/}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
                             err "Unexpected entry in the certificate part of this backup."
@@ -7547,20 +7751,29 @@ ezb_apply_certs() {
     local src="$1/certs" dom f dest rc=0
     EZB_A_CERT_FILES=0
     [[ -d "$src" ]] || return 0
+    if [[ -L "$CERT_DIR" ]]; then
+        err "${CERT_DIR} is a symbolic link; certificates will not be restored into it."
+        return 1
+    fi
     if [[ ! -d "$CERT_DIR" ]]; then
         mkdir -p -- "$CERT_DIR" || return 1
         EZB_NEW+=("$CERT_DIR")
         chmod 700 -- "$CERT_DIR" || return 1
     fi
     for dom in "$src"/*; do
-        [[ -d "$dom" ]] || continue
+        [[ -d "$dom" && ! -L "$dom" ]] || continue
         dest="$CERT_DIR/${dom##*/}"
+        if [[ -L "$dest" ]]; then
+            err "${dest} is a symbolic link; certificates will not be restored into it."
+            rc=1
+            continue
+        fi
         if [[ ! -d "$dest" ]]; then
             mkdir -m 700 -- "$dest" || return 1
             EZB_NEW+=("$dest")
         fi
         for f in "$dom"/*; do
-            [[ -f "$f" ]] || continue
+            [[ -f "$f" && ! -L "$f" ]] || continue
             if ezb_put_file "$f" "$dest/${f##*/}"; then
                 [[ "${f##*/}" == "privkey.pem" ]] && chmod 600 -- "$dest/${f##*/}"
                 EZB_A_CERT_FILES=$((EZB_A_CERT_FILES + 1))
@@ -7580,6 +7793,11 @@ ezb_apply_sites() {
     local src="$1/nginx-sites" name rc=0
     shift
     EZB_A_SITES=() EZB_A_SKIPPED=()
+    (($# == 0)) && return 0
+    if [[ -L "$NGX_CONFD" ]]; then
+        err "${NGX_CONFD} is a symbolic link; nginx sites will not be restored into it."
+        return 1
+    fi
     for name in "$@"; do
         if [[ -e "$NGX_CONFD/$name" || -L "$NGX_CONFD/$name" ]] && ! ezb_site_managed "$NGX_CONFD/$name"; then
             warn "${NGX_CONFD}/${name} exists and was not made by ezvps; it is not overwritten."
@@ -7699,7 +7917,10 @@ ezb_restore_cmd() {
     # Sites need nginx: its config dir and the nginx command (for the config test).
     nsites=${#EZB_V_SITES[@]}
     if ((nsites > 0)); then
-        if [[ -d "$NGX_CONFD" ]] && have_cmd nginx; then
+        if [[ -L "$NGX_CONFD" ]]; then
+            err "${NGX_CONFD} is a symbolic link; nginx sites will not be restored into it."
+            step1_ok=0
+        elif [[ -d "$NGX_CONFD" ]] && have_cmd nginx; then
             do_sites=1
         else
             warn "nginx (or ${NGX_CONFD}) is not present, so the nginx sites in this backup are NOT restored."
@@ -7768,16 +7989,21 @@ ezb_restore_cmd() {
         if ((failed == 1)); then
             err "Skipping state file restore because the script restore failed."
         else
-            if [[ ! -d "$EZB_STATE_DIR" ]]; then mkdir -p -- "$EZB_STATE_DIR" && chmod 700 -- "$EZB_STATE_DIR"; fi
-            for name in "${EZB_V_STATE[@]}"; do
-                if ezb_put_file "$sel/state/$name" "$EZB_STATE_DIR/$name" && cmp -s -- "$sel/state/$name" "$EZB_STATE_DIR/$name"; then
-                    :
-                else
-                    err "Could not restore ${EZB_STATE_DIR}/${name}."
-                    failed=1
-                fi
-            done
-            ((failed == 0)) && restored+=("state files: ${EZB_V_STATE[*]} in ${EZB_STATE_DIR} (verified)")
+            if [[ -L "$EZB_STATE_DIR" ]]; then
+                err "${EZB_STATE_DIR} is a symbolic link; state files will not be restored into it."
+                failed=1
+            else
+                if [[ ! -d "$EZB_STATE_DIR" ]]; then mkdir -p -- "$EZB_STATE_DIR" && chmod 700 -- "$EZB_STATE_DIR"; fi
+                for name in "${EZB_V_STATE[@]}"; do
+                    if ezb_put_file "$sel/state/$name" "$EZB_STATE_DIR/$name" && cmp -s -- "$sel/state/$name" "$EZB_STATE_DIR/$name"; then
+                        :
+                    else
+                        err "Could not restore ${EZB_STATE_DIR}/${name}."
+                        failed=1
+                    fi
+                done
+                ((failed == 0)) && restored+=("state files: ${EZB_V_STATE[*]} in ${EZB_STATE_DIR} (verified)")
+            fi
         fi
     fi
     info ""
@@ -7942,8 +8168,12 @@ upd_check_cmd() {
         # An update is available (or the installed commit is unknown):
         # offer the already-fetched candidate right away. The write
         # preflight (backup directory) runs inside upd_apply_latest,
-        # after a yes, so declining writes nothing.
+        # after a yes, so declining writes nothing. UPD_FROM_CHECK also
+        # stops the already-latest path from recording the commit:
+        # a check writes nothing at all.
+        UPD_FROM_CHECK=1
         require_cmds bash && upd_apply_latest
+        UPD_FROM_CHECK=0
     fi
     upd_cleanup
     return 0
@@ -7972,6 +8202,7 @@ upd_verify_script() {
 # ezb_install_script <src>: temp file next to the target, mode 755, atomic mv.
 ezb_install_script() {
     local tmp dir="${EZB_BIN%/*}"
+    [[ -L "$EZB_BIN" ]] && return 1
     mkdir -p -- "$dir" || return 1
     tmp="$(mktemp "${dir}/.ezvps.XXXXXX")" || return 1
     if cp -- "$1" "$tmp" && chmod 0755 -- "$tmp" && mv -f -- "$tmp" "$EZB_BIN"; then
@@ -8036,6 +8267,8 @@ upd_apply_latest() {
         info "Already the latest script; nothing to replace."
         if [[ "$UPD_INST_COMMIT" == "$UPD_LATEST_COMMIT" ]]; then
             info "Install record already matches."
+        elif [[ "${UPD_FROM_CHECK:-0}" == "1" ]]; then
+            info "The install record does not name this commit yet; 'Update ezvps' records it."
         elif upd_state_write "$new_v" "$UPD_LATEST_COMMIT" "$UPD_SOURCE"; then
             info "Recorded ${new_v} (${UPD_LATEST_COMMIT:0:12})."
         else

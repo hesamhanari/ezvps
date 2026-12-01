@@ -1554,8 +1554,8 @@ backend reports it:
 |---------|----------------|----|--------|-----------------------|
 | ufw | every row of `ufw status numbered` (IPv4 and IPv6 rows have their own numbers) | ufw's rule number | ufw's word (`allow in`, `deny in`, `limit in`, ...) | the `To` column (port, range, or application profile followed by its ports from `ufw app info`) and the `From` column |
 | firewalld | ports, services and rich rules of the **default zone and every other active zone**; the zone is part of the rule text; zones bound to sources get a note | the row number in this list (firewalld has no numbers); the rule is removed by what it is, not by the number | `allow` for ports and services, `accept`/`reject`/`drop` for rich rules | the port, or the service name followed by the ports `--info-service` reports; a rich rule's source |
-| nftables | the rules of every **input chain** (`type filter hook input`); a set definition, a forward/output chain, other tables' chains are not shown; a note says so | the nftables rule **handle** | the verdict (`accept`, `drop`, `reject`, ...) | `dport` (a `{ 80, 443 }` set is shown as `80,443`) and `saddr` |
-| iptables | the `INPUT` chain of the filter table, IPv4 (no `ip6tables`); a note says so | the rule number in that chain | `-j` target (`accept`, `drop`, `reject`, or a chain name) | `--dport`/`--dports` and `-s` |
+| nftables | the rules of every **input chain** (`type filter hook input`); a set definition, a forward/output chain, other tables' chains are not shown; a note says so | the nftables rule **handle** | the verdict (`accept`, `drop`, `reject`, ...) | `dport` (a `{ 80, 443 }` set is shown as `80,443`) and `saddr` (relational `saddr`, such as `!=`, is shown with its operator, e.g. `!=192.0.2.0/24`) |
+| iptables | the `INPUT` chain of the filter table, IPv4 (no `ip6tables`); a note says so | the rule number in that chain | `-j` target (`accept`, `drop`, `reject`, or a chain name) | `--dport`/`--dports` and `-s` (negated `! -s` is shown as `!<source>`, e.g. `!198.51.100.0/24`) |
 
 A cell the backend does not report for a rule is `-`. A disabled ufw or a firewalld that is not running
 says it reports no rules. Nothing is guessed from files on disk.
@@ -1727,17 +1727,20 @@ entries are counted, not listed. Backups that other modules make in the same dir
 4. **The current state is backed up first** (a full backup, reason `pre-restore`); if that fails, nothing
    is restored.
 5. Step 1, certificates then nginx sites: written atomically (temp file in the same directory + `mv`),
-   modes kept (directories 700, `privkey.pem` 600). A hand-written file or a symlink with the same site name
-   is **never overwritten** (named in the report). Sites are restored only when nginx and its `conf.d`
+   modes kept (directories 700, `privkey.pem` 600). Symlinked live directories (`/etc/ssl/ezvps`, a
+   certificate domain directory, `/etc/nginx/conf.d`) and symlinked live target files are **refused**
+   and never written through; a hand-written file or a symlink with the same site name is **never
+   overwritten** (named in the report). Sites are restored only when nginx and its non-symlink `conf.d`
    exist. They are verified byte for byte, and **`nginx -t` must pass**; only then is nginx reloaded (and
-   only if it is running). **A failing config test, or a copy that does not verify, rolls back everything
-   step 1 wrote**: files it created are removed, files it replaced are put back from the pre-restore
-   backup, the rollback is verified, `nginx -t` is run again, nginx is not reloaded, and the script and state
-   files have not been touched yet.
-6. Step 2, the ezvps script first (atomic, mode 755), then the state files: each is verified byte for byte, the
-   script also by `bash -n` and `--version`. The script goes first so state files are never left mismatched
-   with it on rollback: a script that does not verify is replaced by the pre-restore copy again, and the
-   state files are then skipped.
+   only if it is running). **A failing config test, a copy that does not verify, or a refused live
+   symlink rolls back everything step 1 wrote**: files it created are removed, files it replaced are put
+   back from the pre-restore backup, the rollback is verified, `nginx -t` is run again, nginx is not
+   reloaded, and the script and state files have not been touched yet.
+6. Step 2, the ezvps script first (atomic, mode 755), then the state files: symlinked live state directories,
+   state files and `/usr/local/bin/ezvps` are refused; each is verified byte for byte, the script also by
+   `bash -n` and `--version`. The script goes first so state files are never left mismatched with it on
+   rollback: a script that does not verify is replaced by the pre-restore copy again, and the state files are
+   then skipped.
 7. The report says what was restored (each line backed by the verification above), what was skipped and why,
    and where the pre-restore backup is.
 
@@ -1958,6 +1961,7 @@ Defaults are the real paths; none of these relax a check on a real server.
 | `EZVPS_TOOL_PREFIX` | ezvps (Backpack, ctunnel, Lazyports, Uninstall report) | install prefix of the tools (default `/usr/local`: binaries in `<prefix>/bin`, ctunnel's man page in `<prefix>/share/man/man1`; also passed to `make` as `PREFIX`) |
 | `EZVPS_BACKPACK_CONF_DIR` | ezvps (Backpack) | Backpack's config directory, backed up before changes (default `/etc/backpack`) |
 | `EZVPS_NO_PAUSE=1` | ezvps | do not wait for Enter |
+| `EZVPS_UTF8_REEXEC=1` | ezvps | set by ezvps itself on the one re-exec it does for interactive TUI runs when the locale is not UTF-8 (the TUI glyphs are `$'\uXXXX'` escapes); prevents a re-exec loop |
 
 ## 8. Tests
 

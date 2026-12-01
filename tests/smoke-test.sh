@@ -149,6 +149,16 @@ check "failure status is reported" contains "$OUT" "exited with status 3"
 check "ezvps still returns to the menu" contains "$OUT" "Returned to ezvps."
 check "ezvps still exits 0" equals "$RC" 0
 
+echo "== L2TP: ezl2tp killed by SIGINT (Ctrl-C) does not kill ezvps"
+SIGINT_BIN="$WORK/sigint-bin"
+cp -a "$STUB_BIN" "$SIGINT_BIN"
+printf '#!/bin/sh\nkill -INT "$PPID"\nkill -INT $$\n' >"$SIGINT_BIN/ezl2tp"
+chmod +x "$SIGINT_BIN/ezl2tp"
+run_ezvps "$SIGINT_BIN" "1\n\n0\n"
+check "ezl2tp killed by SIGINT: ezvps survives and returns" contains "$OUT" "Returned to ezvps."
+check "ezl2tp killed by SIGINT: menu is shown again" at_least_menus "$OUT" 2
+check "ezl2tp killed by SIGINT: exit status 0" equals "$RC" 0
+
 echo "== L2TP: ezl2tp missing"
 run_ezvps "$EMPTY_BIN" "1\n\n0\n"
 check "says easyl2tp is not installed" contains "$OUT" "easyl2tp is not installed"
@@ -1674,6 +1684,14 @@ check "add again: file unchanged" equals "$(file_sum "$F")" "$SUM"
 check "add again: still a single site file" equals "$(find "$EZVPS_NGINX_DIR/conf.d" -type f | wc -l)" 1
 check "add again: no second reload" equals "$(nlog_count '^systemctl reload nginx$')" 1
 check "add again: no backup" equals "$(ngx_backups example.com)" 0
+ln -s "$F" "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
+run_ezvps "$NGX_BOX_INST" "${N}5\nlink.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
+check "add: a symlinked site file is refused" contains "$OUT" "exists but is not a regular file"
+check "add: the symlink target is unchanged" equals "$(file_sum "$F")" "$SUM"
+run_ezvps "$NGX_BOX_INST" "${N}6\nlink.example.com\n\n0\n\n0\n"
+check "remove: a symlinked site file is refused" contains "$OUT" "is not a regular file; ezvps will not remove it"
+check "remove: the symlink is still there" test -L "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
+rm -f "$EZVPS_NGINX_DIR/conf.d/link.example.com.conf"
 run_ezvps "$NGX_BOX_INST" "${N}5\nexample.com\n127.0.0.1:4000\nn\n\n0\n\n0\n"
 check "different upstream: finds the existing site and asks before overwriting" contains "$OUT" "A site for example.com already exists"
 check "different upstream, declined: cancelled" contains "$OUT" "Cancelled. Nothing was changed."
@@ -2157,6 +2175,15 @@ ngx_up
 printf '%s\n' "events {" "}" >"$EZVPS_NGINX_DIR/nginx.conf"
 run_ezvps "$NGX_BOX_INST" "${N}5\nh.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
 check "map without an http block: explained, nothing guessed" contains "$OUT" "Found no http block"
+new_ngx mode_keep
+ngx_up
+mk_nginx_conf 0 0
+chmod 640 "$EZVPS_NGINX_DIR/nginx.conf"
+run_ezvps "$NGX_BOX_INST" "${N}5\nmode.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
+check "include + map add: nginx.conf mode 640 is preserved" equals "$(stat -c %a "$EZVPS_NGINX_DIR/nginx.conf")" 640
+check "include + map add: include was added inside http" include_in_http "$EZVPS_NGINX_DIR/nginx.conf"
+check "include + map add: map was added once" equals "$(cnt "$EZVPS_NGINX_DIR/nginx.conf" 'map $http_upgrade $connection_upgrade')" 1
+check "include + map add: no .nginx.conf.ezvps-* temp file remains" test -z "$(find "$EZVPS_NGINX_DIR" -maxdepth 1 -name '.nginx.conf.ezvps-*')"
 
 echo "-- List sites shows the proxy_pass upstream of every file"
 new_ngx lsp
@@ -4199,6 +4226,13 @@ exit "${FAKE_PASSWD_RC:-0}"
 EOF
 mkstub "$SSH_STUBS/chown" <<'EOF'
 echo "chown $*" >>"$FAKE_LOG"
+if [[ -n "${FAKE_CHOWN_FAIL_NTH:-}" ]]; then
+    n=0
+    [[ -f "$FAKE_LOG.chown_n" ]] && read -r n <"$FAKE_LOG.chown_n"
+    n=$((n + 1))
+    echo "$n" >"$FAKE_LOG.chown_n"
+    ((n == FAKE_CHOWN_FAIL_NTH)) && exit 1
+fi
 exit "${FAKE_CHOWN_RC:-0}"
 EOF
 mkstub "$SSH_STUBS/apt-get" <<'EOF'
@@ -4357,7 +4391,7 @@ GROUP
     export EZVPS_BACKUP_DIR="$FIX/backup" EZVPS_SSH_WAIT_SECONDS=0
     : >"$FAKE_LOG"
     unset SUDO_USER SUDO_UID SSH_CONNECTION FAKE_USERADD_FAIL FAKE_USERMOD_FAIL FAKE_USERMOD_NOOP FAKE_USERDEL_FAIL \
-        FAKE_PASSWD_RC FAKE_CHOWN_RC FAKE_SSHD_FAIL_AFTER_MANAGED FAKE_RESTART_FAIL FAKE_RESTART_FAIL_ONCE FAKE_NO_REBIND \
+        FAKE_PASSWD_RC FAKE_CHOWN_RC FAKE_CHOWN_FAIL_NTH FAKE_SSHD_FAIL_AFTER_MANAGED FAKE_RESTART_FAIL FAKE_RESTART_FAIL_ONCE FAKE_NO_REBIND \
         FAKE_SOCKET FAKE_SSH_DOWN
 }
 ssh_write_config() { # a Debian-style sshd_config with a cloud-init style drop-in that sets PasswordAuthentication
@@ -4844,6 +4878,57 @@ ssh_new
 run_ssh "4\n3\n1\ny\nn\n0\n"
 check "password auth no with no keys: the final question can still decline" file_lacks "$FIX/sshd_config" "PasswordAuthentication no"
 ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf '# no keys yet\n\n' >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\nn\n0\n"
+check "password auth no with a comment-only authorized_keys: still counts as no keys" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf '# %s\n\t# %s\n\n' "$SSH_KEY_LINE" "$SSH_KEY_LINE2" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\nn\n0\n"
+check "password auth no with only commented-out keys: still counts as no keys" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf 'cert-authority\t%s\n' "$SSH_KEY_LINE" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with tab-separated cert-authority option: counts as a key" not_contains "$OUT" "No account has an authorized_keys file yet"
+check "password auth no with tab-separated cert-authority option: applied" file_has "$FIX/sshd_config" "PasswordAuthentication no"
+ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf '\tno-pty,command="/bin/true" %s\n' "$SSH_KEY_LINE" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with leading tab and key options: counts as a key" not_contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/root/.ssh"
+printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with only root's key and PermitRootLogin prohibit-password: root counts" not_contains "$OUT" "No account has an authorized_keys file yet"
+check "password auth no with only root's key and PermitRootLogin prohibit-password: applied" file_has "$FIX/sshd_config" "PasswordAuthentication no"
+ssh_new
+mkdir -p "$FIX/root/.ssh"
+printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
+SSHBIN_NOPRL="$SSHW/bin-noprl"
+rm -rf "$SSHBIN_NOPRL"
+cp -a "$SSHBIN" "$SSHBIN_NOPRL"
+rm -f "$SSHBIN_NOPRL/sshd"
+cat >"$SSHBIN_NOPRL/sshd" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-T"* ]]; then
+    echo "port 22"
+    echo "passwordauthentication yes"
+fi
+exit 0
+EOF
+chmod +x "$SSHBIN_NOPRL/sshd"
+OUT="$(printf '4\n3\n1\nn\n0\n' | PATH="$SSHBIN_NOPRL" "$BASH_BIN" "$EZVPS" ssh 2>&1)"
+check "password auth no with only root's key and absent permitrootlogin: root does not count" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/root/.ssh"
+printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
+run_ssh "4\n2\n1\ny\n0\n"
+run_ssh "4\n3\n1\nn\n0\n"
+check "password auth no with only root's key and PermitRootLogin no: root does not count" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
 printf 'KbdInteractiveAuthentication yes\n' >"$FIX/sshd_config.d/10-kbd.conf"
 mkdir -p "$FIX/home/testadmin/.ssh"
 printf '%s\n' "$SSH_KEY_LINE" >"$FIX/home/testadmin/.ssh/authorized_keys"
@@ -4887,7 +4972,8 @@ check "key: a new authorized_keys is created" test -f "$AK"
 check "key: the key line is in it exactly once" equals "$(count_in_file "$AK" "$SSH_BLOB_ED")" 1
 check "key: authorized_keys is mode 600" equals "$(stat -c %a "$AK")" 600
 check "key: .ssh is mode 700" equals "$(stat -c %a "$FIX/home/testuser/.ssh")" 700
-check "key: ownership is set to the user's uid:gid on .ssh and authorized_keys" log_has "chown 2002:2002 $FIX/home/testuser/.ssh $AK"
+check "key: ownership is set to the user's uid:gid on .ssh" log_has "chown 2002:2002 $FIX/home/testuser/.ssh"
+check "key: the temp file is chowned before the rename" log_has "chown 2002:2002 $FIX/home/testuser/.ssh/.ezvps-ak."
 check "key: reports the user and file" contains "$OUT" "Key added for testuser: ${AK}"
 check "key: the key data is never printed" not_contains "$OUT" "$SSH_BLOB_ED"
 check "key: shows only the type and comment" contains "$OUT" "type    : ssh-ed25519"
@@ -4980,10 +5066,22 @@ ssh_new
 FAKE_CHOWN_RC=1 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: a failing chown is reported, not hidden" contains "$OUT" "Could not set up"
 check "key: a failing chown does not claim success" not_contains "$OUT" "Key added for"
+check "key: a failing pre-mv chown removes newly created .ssh" test ! -e "$FIX/home/testuser/.ssh"
+ssh_new
+mkdir -p "$FIX/home/testuser/.ssh"
+printf '# old keys\n' >"$FIX/home/testuser/.ssh/authorized_keys"
+orig_ak_inode="$(stat -c %i "$FIX/home/testuser/.ssh/authorized_keys")"
+FAKE_CHOWN_FAIL_NTH=2 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
+check "key: a failing second chown keeps the previous authorized_keys" equals "$(<"$FIX/home/testuser/.ssh/authorized_keys")" "# old keys"
+check "key: a failing second chown never ran mv (inode unchanged)" equals "$(stat -c %i "$FIX/home/testuser/.ssh/authorized_keys")" "$orig_ak_inode"
+check "key: a failing second chown leaves no temp file behind" test -z "$(find "$FIX/home/testuser/.ssh" -name '.ezvps-ak.*')"
+ssh_new
+FAKE_CHOWN_FAIL_NTH=2 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
+check "key: a failing second chown with new .ssh leaves no .ssh or authorized_keys" test ! -e "$FIX/home/testuser/.ssh"
 ssh_new
 run_ssh "5\nroot\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: root can receive a key (its own home directory)" test -s "$FIX/root/.ssh/authorized_keys"
-check "key: root's authorized_keys is owned by uid 0" log_has "chown 0:0 $FIX/root/.ssh $FIX/root/.ssh/authorized_keys"
+check "key: the temp file is chowned before the rename" log_has "chown 0:0 $FIX/root/.ssh/.ezvps-ak."
 ssh_new
 OUT="$(printf '5\ntestuser\n%s\ny\n0\n' "$SSH_KEY_LINE" | env -u EZVPS_SKIP_OS_CHECK EZVPS_OS_RELEASE="$OSD/ubuntu2510" PATH="$SSHBIN" "$BASH_BIN" "$EZVPS" ssh 2>&1)"
 check "key: unsupported system is refused before any prompt" contains "$OUT" "SSH and Users needs a supported system"
@@ -5922,8 +6020,33 @@ check "nft list: ids are the handles, in nft's own order" before_in "$OUT" "$(fw
 check "nft list: rules of the forward chain are not shown" not_contains "$OUT" "inet filter forward:"
 check "nft list: a set definition is not mistaken for a rule" not_contains "$OUT" "192.0.2.66"
 check "nft list: count" contains "$OUT" "6 rule(s), in the order nftables reports them."
+fw_new
+fw_nft_fixture
+printf '%s\n' 'inet|filter|input|10|tcp dport != 22 drop' \
+    'inet|filter|input|11|ip saddr != 192.0.2.0/24 tcp dport 8443 accept' \
+    'inet|filter|input|12|tcp dport == 443 accept' \
+    'inet|filter|input|13|tcp dport < 1024 drop' \
+    'inet|filter|input|14|tcp dport > 1024 accept' \
+    'inet|filter|input|15|tcp dport <= 1024 drop' \
+    'inet|filter|input|16|tcp dport >= 1024 accept' \
+    'inet|filter|input|17|ip saddr < 192.0.2.10 tcp dport 9443 accept' >>"$FW_STATE_DIR/nft.rules"
+run_fw "$FWBIN_NFT1" "2\n0\n"
+check "nft list: a negated dport is not a positive cover" contains "$OUT" "$(fw_rowp 10 drop tcp - -)inet filter input: tcp dport != 22 drop"
+check "nft list: a negated source is shown with its operator" contains "$OUT" "$(fw_rowp 11 accept tcp 8443 '!=192.0.2.0/24')inet filter input: ip saddr != 192.0.2.0/24 tcp dport 8443 accept"
+check "nft list: explicit == dport is parsed" contains "$OUT" "$(fw_rowp 12 accept tcp 443 -)inet filter input: tcp dport == 443 accept"
+check "nft list: dport < is not a positive cover" contains "$OUT" "$(fw_rowp 13 drop tcp - -)inet filter input: tcp dport < 1024 drop"
+check "nft list: dport > is not a positive cover" contains "$OUT" "$(fw_rowp 14 accept tcp - -)inet filter input: tcp dport > 1024 accept"
+check "nft list: dport <= is not a positive cover" contains "$OUT" "$(fw_rowp 15 drop tcp - -)inet filter input: tcp dport <= 1024 drop"
+check "nft list: dport >= is not a positive cover" contains "$OUT" "$(fw_rowp 16 accept tcp - -)inet filter input: tcp dport >= 1024 accept"
+check "nft list: relational saddr < is shown with its operator" contains "$OUT" "$(fw_rowp 17 accept tcp 9443 '<192.0.2.10')inet filter input: ip saddr < 192.0.2.10 tcp dport 9443 accept"
 check "nft list: scope note" contains "$OUT" "ID is the nftables rule handle"
 check "nft list is read-only" only_reads
+run_fw "$FWBIN_NFT1" "3\n443\ntcp\ny\n0\n"
+check "nft: == dport is treated as already allowed" contains "$OUT" "Port 443/tcp is already allowed by:"
+run_fw "$FWBIN_NFT1" "3\n8443\ntcp\ny\n0\n"
+check "nft: saddr != accept does not block Allow port" flog_has "nft insert rule inet filter input tcp dport 8443 accept"
+run_fw "$FWBIN_NFT1" "3\n9443\ntcp\ny\n0\n"
+check "nft: saddr < accept does not block Allow port" flog_has "nft insert rule inet filter input tcp dport 9443 accept"
 fw_new
 fw_nft_fixture
 run_fw "$FWBIN_NFT1" "3\n8080\ntcp\ny\n0\n"
@@ -6014,6 +6137,37 @@ check "iptables list: scope note (INPUT chain, IPv4)" contains "$OUT" "INPUT cha
 check "iptables list is read-only" only_reads
 fw_new
 fw_ipt_fixture
+printf '%s\n' '-p tcp -m tcp ! --dport 22 -j DROP' \
+    '! -s 198.51.100.0/24 -p tcp -m tcp --dport 8443 -j ACCEPT' \
+    '! -p tcp -j DROP' \
+    '-p tcp -m multiport ! --dports 80,443 -j ACCEPT' \
+    '-s 192.0.2.1 -p tcp -m tcp --dport 22 -m comment --comment "avoid ! -s mistake" -j ACCEPT' >>"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "2\n0\n"
+check "iptables list: a negated dport is not a positive cover" contains "$OUT" "$(fw_rowp 8 drop tcp - -)-A INPUT -p tcp -m tcp ! --dport 22 -j DROP"
+check "iptables list: a negated source is shown with ! prefix" contains "$OUT" "$(fw_rowp 9 accept tcp 8443 '!198.51.100.0/24')-A INPUT ! -s 198.51.100.0/24"
+check "iptables list: negated -p is not recorded as proto" contains "$OUT" "$(fw_rowp 10 drop - - -)-A INPUT ! -p tcp -j DROP"
+check "iptables list: negated --dports is not a positive cover" contains "$OUT" "$(fw_rowp 11 accept tcp - -)-A INPUT -p tcp -m multiport ! --dports 80,443 -j ACCEPT"
+check "iptables list: ! -s inside a comment does not suppress the real -s source" contains "$OUT" "$(fw_rowp 12 accept tcp 22 192.0.2.1)-A INPUT -s 192.0.2.1"
+run_fw "$FWBIN_IPT1" "3\n8443\ntcp\ny\n0\n"
+check "iptables: a negated-source allow does not block Allow port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8443 -j ACCEPT"
+fw_new
+echo DROP >"$FW_STATE_DIR/ipt.policy"
+printf '%s\n' '-p tcp -m multiport ! --dports 8080,8443 -j ACCEPT' >"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
+check "iptables: a negated --dports allow does not block Allow port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
+fw_new
+echo DROP >"$FW_STATE_DIR/ipt.policy"
+printf '%s\n' '-p tcp -m tcp ! --dport 8080 -j DROP' >"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
+check "iptables: a negated drop is not reported as an existing block" not_contains "$OUT" "already exists"
+fw_new
+echo DROP >"$FW_STATE_DIR/ipt.policy"
+printf '%s\n' '-p tcp -m tcp ! --dport 8080 -j ACCEPT' >"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
+check "iptables: a negated accept does not block adding the port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
+check "iptables: a negated accept is not reported as already allowed" not_contains "$OUT" "already allowed"
+fw_new
+fw_ipt_fixture
 run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
 check "iptables allow: shows the command first" contains "$OUT" "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
 check "iptables allow: the documented insert is run" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
@@ -6058,6 +6212,19 @@ run_fw "$FWBIN_IPT1" "2\n0\n"
 check "iptables failing: the error is shown and the menu goes on" contains "$OUT" "iptables -S INPUT failed: iptables: Permission denied"
 check "iptables failing: exits 0" equals "$RC" 0
 unset FAKE_IPT_FAIL
+# Two changes in the same second (fixed date stub) must not clobber each
+# other's rules backup.
+FWBIN_DATE="$FWW/bin-date"
+rm -rf "$FWBIN_DATE"
+cp -a "$FWBIN_IPT1" "$FWBIN_DATE"
+rm -f "$FWBIN_DATE/date" # the copy holds a symlink to the real date; never write through it
+printf '#!/bin/sh\necho 20260101-000000\n' >"$FWBIN_DATE/date"
+chmod +x "$FWBIN_DATE/date"
+fw_new
+fw_ipt_fixture
+run_fw "$FWBIN_DATE" "3\n8080\ntcp\ny\n3\n8443\ntcp\ny\n0\n"
+check "two rule backups in the same second: both kept" equals "$(backup_listings iptables)" 2
+check "two rule backups in the same second: the second got a suffix" bash -c 'ls "$1"/firewall-iptables.*-02 >/dev/null 2>&1' _ "$EZVPS_BACKUP_DIR"
 
 echo "-- Firewall: SSH warning for allow-all-TCP rules and jumps to other chains"
 # fw_ssh_case <ipt|nft> <rule id> <warn|plain> <label> [text the warning must contain]
@@ -6833,6 +7000,65 @@ bk_tamper "a symlink inside a certificate directory" t_cert_link
 bk_tamper "a directory inside the state part" t_state_dir
 bk_tamper "a symlink inside the state part" t_state_link
 bk_tamper "a symlinked script" t_bin_link
+t_top_link() { ln -s /etc/passwd "$BKA/top-link"; }
+t_top_file() { printf 'x\n' >"$BKA/extra.txt"; }
+t_bin_extra() { ln -s /etc/passwd "$BKA/bin/extra"; }
+t_dotdot_state() { ln -s /etc/passwd "$BKA/state/..evil.state"; }
+t_dotdot_cert() { ln -s /etc/passwd "$BKA/certs/example.com/..link.pem"; }
+bk_tamper "a symlink at the top level" t_top_link
+bk_tamper "an extra file at the top level" t_top_file
+bk_tamper "an extra entry in the bin part" t_bin_extra
+bk_tamper "a ..name symlink inside the state part" t_dotdot_state
+bk_tamper "a ..name symlink inside a certificate directory" t_dotdot_cert
+
+bk_restore_setup
+mkdir -p "$D/elsewhere"
+rm -rf "$D/certs/example.com"
+ln -s "$D/elsewhere" "$D/certs/example.com"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live certificate directory is refused" contains "$OUT" "is a symbolic link; certificates will not be restored"
+check "restore: nothing was written through the certificate symlink" test ! -e "$D/elsewhere/privkey.pem"
+check "restore: symlinked certificate directory rolls back cleanly" contains "$OUT" "Rolled back: certificates and sites are as they were"
+bk_restore_setup
+mkdir -p "$D/elsewhere-keydir"
+rm -f "$D/certs/example.com/privkey.pem"
+ln -s "$D/elsewhere-keydir" "$D/certs/example.com/privkey.pem"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live privkey.pem (even to a directory) is refused" contains "$OUT" "Could not restore ${D}/certs/example.com/privkey.pem."
+check "restore: nothing was written into the privkey symlink target dir" equals "$(ls -A "$D/elsewhere-keydir")" ""
+check "restore: symlinked privkey failure rolls back cleanly" contains "$OUT" "Rolled back: certificates and sites are as they were"
+bk_restore_setup
+mkdir -p "$D/elsewhere-confd"
+rm -rf "$D/nginx/conf.d"
+ln -s "$D/elsewhere-confd" "$D/nginx/conf.d"
+before_certs="$(bk_snap "$D/certs")"
+before_bin="$(bk_snap "$D/bin")"
+before_state="$(bk_snap "$D/state")"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live conf.d directory is refused" contains "$OUT" "is a symbolic link; nginx sites will not be restored"
+check "restore: nothing was written through the conf.d symlink" test ! -e "$D/elsewhere-confd/example.com.conf"
+check "restore: symlinked conf.d rolls back certs and leaves script and state untouched" bash -c '[[ "$1" == "$2" && "$3" == "$4" && "$5" == "$6" ]]' _ "$(bk_snap "$D/certs")" "$before_certs" "$(bk_snap "$D/bin")" "$before_bin" "$(bk_snap "$D/state")" "$before_state"
+bk_restore_setup
+mkdir -p "$D/elsewhere-state"
+rm -rf "$D/state"
+ln -s "$D/elsewhere-state" "$D/state"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live state directory is refused" contains "$OUT" "is a symbolic link; state files will not be restored"
+check "restore: nothing was written through the state symlink" test ! -e "$D/elsewhere-state/3x-ui.state"
+bk_restore_setup
+mkdir -p "$D/elsewhere-statefile"
+rm -f "$D/state/3x-ui.state"
+ln -s "$D/elsewhere-statefile" "$D/state/3x-ui.state"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live state file target is refused" contains "$OUT" "Could not restore ${D}/state/3x-ui.state."
+check "restore: nothing was written into the state file symlink target dir" equals "$(ls -A "$D/elsewhere-statefile")" ""
+bk_restore_setup
+mkdir -p "$D/elsewhere-bindir"
+rm -f "$D/bin/ezvps"
+ln -s "$D/elsewhere-bindir" "$D/bin/ezvps"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live ezvps script target is refused" contains "$OUT" "The restored ezvps script did not verify"
+check "restore: nothing was written into the ezvps symlink target dir" equals "$(ls -A "$D/elsewhere-bindir")" ""
 
 # --- check for updates -----------------------------------------------------------------------------
 echo "-- Check for updates"
@@ -7058,6 +7284,13 @@ check "update (identical script, unknown commit): the record has commit and sour
 check "update (identical script, unknown commit): no backup, no question" bash -c '[[ "$1" == 0 && "$2" != *"Update available"* ]]' _ "$(bk_n)" "$OUT"
 run_bk "$BKBIN" "1\n0\n" update
 check "update (identical script): the next check says up to date" contains "$OUT" "Up to date"
+bk_new
+cp "$D/main/ezvps" "$D/bin/ezvps"
+chmod 755 "$D/bin/ezvps"
+rm -f "$D/state/install.state"
+run_bk "$BKBIN" "1\n${BK_SRC_HTTPS}\n0\n" update
+check "check (identical script, unknown commit): says the record does not name it yet" contains "$OUT" "The install record does not name this commit yet"
+check "check (identical script, unknown commit): install.state is not written" test ! -e "$D/state/install.state"
 bk_new
 BK_EXTRA=(EZVPS_BACKUP_DIR="$D/afile/sub")
 printf 'x\n' >"$D/afile"
@@ -7344,6 +7577,7 @@ run_ezvps "$EMPTY_BIN" "" --help
 check "--help lists backup, update and uninstall and no longer says 'not implemented'" bash -c '[[ "$1" == *"backup update uninstall"* && "$1" != *"not implemented yet"* ]]' _ "$OUT"
 
 echo "== source rules"
+check "every apt-get install/purge runs noninteractive" bash -c 'test -z "$(grep -hE "apt-get (install|purge)" "$1" "$2" | grep -vE "info |warn |err " | grep -v "DEBIAN_FRONTEND=noninteractive")"' _ "$EZVPS" "$INSTALL"
 # curl may appear only in the 3x-ui functions that need it; never in the L2TP
 # path, the menu or the main script body.
 curl_functions() {
@@ -7500,6 +7734,16 @@ RC=$?
 check "install without ezl2tp exits 0" equals "$RC" 0
 check "install without ezl2tp says so" contains "$OUT" "ezl2tp not found"
 
+# A dangling symlink at the target must not abort the install.
+IDANG="$WORK/inst-dangling"
+mkdir -p "$IDANG/bin" "$IDANG/backup" "$IDANG/state"
+ln -s /nonexistent/ezvps "$IDANG/bin/ezvps"
+OUT="$(EZVPS_BIN_DIR="$IDANG/bin" EZVPS_BACKUP_DIR="$IDANG/backup" EZVPS_STATE_DIR="$IDANG/state" "$BASH_BIN" "$INSTALL" 2>&1)"
+RC=$?
+check "dangling symlink target: install exits 0" equals "$RC" 0
+check "dangling symlink target: ezvps is installed" test -x "$IDANG/bin/ezvps"
+check "dangling symlink target: the symlink itself was backed up" bash -c 'test -L "$(find "$1" -maxdepth 1 -name "ezvps.*" | head -n1)"' _ "$IDANG/backup"
+
 # Needed programs (git, curl, diffutils) are installed without asking when
 # missing; a failure only warns and ezvps still installs.
 IDEP="$WORK/inst-deps"
@@ -7586,6 +7830,7 @@ RC=$?
 check "curl mode (good download): exits 0" equals "$RC" 0
 check "curl mode (good download): prints the URL before downloading" contains "$OUT" "https://raw.githubusercontent.com/hesamhanari/ezvps/main/ezvps"
 check "curl mode (good download): invokes curl -fsSL" contains "$(<"$FAKE_CURL_LOG")" "-fsSL"
+check "curl mode (good download): curl is https-only with retries and timeouts" contains "$(<"$FAKE_CURL_LOG")" "--proto =https --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120"
 check "curl mode (good download): never executes the downloaded script to verify it" not_contains "$OUT" "CURL-DOWNLOADED-SCRIPT-EXECUTED"
 check "curl mode (good download): installs executable ezvps" test -x "$ICURL/good/bin/ezvps"
 check "curl mode (good download): installed script matches downloaded payload" cmp -s "$FAKE_CURL_PAYLOAD" "$ICURL/good/bin/ezvps"
