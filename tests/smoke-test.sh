@@ -152,7 +152,7 @@ check "ezvps still exits 0" equals "$RC" 0
 echo "== L2TP: ezl2tp killed by SIGINT (Ctrl-C) does not kill ezvps"
 SIGINT_BIN="$WORK/sigint-bin"
 cp -a "$STUB_BIN" "$SIGINT_BIN"
-printf '#!/bin/sh\nkill -INT $$\n' >"$SIGINT_BIN/ezl2tp"
+printf '#!/bin/sh\nkill -INT "$PPID"\nkill -INT $$\n' >"$SIGINT_BIN/ezl2tp"
 chmod +x "$SIGINT_BIN/ezl2tp"
 run_ezvps "$SIGINT_BIN" "1\n\n0\n"
 check "ezl2tp killed by SIGINT: ezvps survives and returns" contains "$OUT" "Returned to ezvps."

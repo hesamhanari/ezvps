@@ -76,11 +76,15 @@ tui_interactive() {
 
 # The glyphs below are $'\uXXXX' escapes, which bash expands to the locale
 # charset at startup; under a C/POSIX locale they stay literal "\u2588"
-# text and garble the menu. On a real terminal, re-exec once with a UTF-8
-# locale in that case (assigning LC_ALL mid-script does not change the
-# expansion). Non-terminal runs never print the glyphs, so they skip this.
-if [[ -t 0 && -t 1 && $'\u2588' == '\u2588' && -z "${EZVPS_UTF8_REEXEC:-}" ]]; then
-    EZVPS_UTF8_REEXEC=1 LC_ALL=C.UTF-8 exec "$BASH" "$0" "$@"
+# text and garble the menu. On an interactive TUI run, re-exec once with a
+# UTF-8 locale in that case (assigning LC_ALL mid-script does not change the
+# expansion). Non-terminal, NO_COLOR, TERM=dumb, and help/version runs never
+# print the glyphs, so they skip this.
+if tui_interactive && [[ -f "$0" && $'\u2588' == '\u2588' && -z "${EZVPS_UTF8_REEXEC:-}" ]]; then
+    case "${1:-}" in
+        -h | --help | help | -V | --version | version) ;;
+        *) EZVPS_UTF8_REEXEC=1 LC_ALL=C.UTF-8 exec "$BASH" "$0" "$@" ;;
+    esac
 fi
 
 # TUI glyphs as \u escapes, so this file stays pure ASCII: literal Unicode
@@ -363,7 +367,7 @@ TUI_CHOICE=""
 tui_select() {
     local prompt="$1" zero_label="$2"
     shift 2
-    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key seq b
+    local items=("$@") n=${#@} total=$((${#@} + 1)) idx=0 i num label pad buf="" key seq b _o=0
     local dots=() dot dcol
     TUI_CHOICE=""
     # Status dots (main menu only): the caller fills TUI_DOTS with one
@@ -458,16 +462,24 @@ tui_select() {
         if [[ "$key" == $'\x1b' ]]; then
             # Escape sequence: read the next byte; a bare ESC (nothing
             # follows within the timeout) means Back. CSI/SS3 sequences
-            # ([... / O...) are drained to their final byte so leftover
+            # ([... / O...) are drained to their final byte (ASCII 64..126,
+            # checked without locale-dependent regex ranges) so leftover
             # digits from F-keys or modified arrows can never be read as
-            # menu digits. Alt+key (ESC + one other byte) is ignored.
+            # menu digits. An ESC-prefixed CSI/SS3 (ESC ESC [ / ESC ESC O)
+            # is drained the same way. Alt+key (ESC + one other byte) is ignored.
             seq=""
             if IFS= read -rsn1 -t 0.1 b; then
                 seq="$b"
+                if [[ "$b" == $'\x1b' ]] && IFS= read -rsn1 -t 0.05 b; then
+                    seq+="$b"
+                fi
                 if [[ "$b" == "[" || "$b" == "O" ]]; then
                     while IFS= read -rsn1 -t 0.05 b; do
                         seq+="$b"
-                        [[ "$b" =~ [@-~] ]] && break
+                        if [[ -n "$b" ]]; then
+                            printf -v _o '%d' "'$b" 2>/dev/null || _o=0
+                            ((_o >= 64 && _o <= 126)) && break
+                        fi
                     done
                 fi
             fi
