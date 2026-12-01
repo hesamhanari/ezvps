@@ -4820,6 +4820,46 @@ printf '# no keys yet\n\n' >"$FIX/home/testadmin/.ssh/authorized_keys"
 run_ssh "4\n3\n1\nn\n0\n"
 check "password auth no with a comment-only authorized_keys: still counts as no keys" contains "$OUT" "No account has an authorized_keys file yet"
 ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf '# %s\n\t# %s\n\n' "$SSH_KEY_LINE" "$SSH_KEY_LINE2" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\nn\n0\n"
+check "password auth no with only commented-out keys: still counts as no keys" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf 'cert-authority\t%s\n' "$SSH_KEY_LINE" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with tab-separated cert-authority option: counts as a key" not_contains "$OUT" "No account has an authorized_keys file yet"
+check "password auth no with tab-separated cert-authority option: applied" file_has "$FIX/sshd_config" "PasswordAuthentication no"
+ssh_new
+mkdir -p "$FIX/home/testadmin/.ssh"
+printf '\tno-pty,command="/bin/true" %s\n' "$SSH_KEY_LINE" >"$FIX/home/testadmin/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with leading tab and key options: counts as a key" not_contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
+mkdir -p "$FIX/root/.ssh"
+printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
+run_ssh "4\n3\n1\ny\n0\n"
+check "password auth no with only root's key and PermitRootLogin prohibit-password: root counts" not_contains "$OUT" "No account has an authorized_keys file yet"
+check "password auth no with only root's key and PermitRootLogin prohibit-password: applied" file_has "$FIX/sshd_config" "PasswordAuthentication no"
+ssh_new
+mkdir -p "$FIX/root/.ssh"
+printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
+SSHBIN_NOPRL="$SSHW/bin-noprl"
+rm -rf "$SSHBIN_NOPRL"
+cp -a "$SSHBIN" "$SSHBIN_NOPRL"
+rm -f "$SSHBIN_NOPRL/sshd"
+cat >"$SSHBIN_NOPRL/sshd" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-T"* ]]; then
+    echo "port 22"
+    echo "passwordauthentication yes"
+fi
+exit 0
+EOF
+chmod +x "$SSHBIN_NOPRL/sshd"
+OUT="$(printf '4\n3\n1\nn\n0\n' | PATH="$SSHBIN_NOPRL" "$BASH_BIN" "$EZVPS" ssh 2>&1)"
+check "password auth no with only root's key and absent permitrootlogin: root does not count" contains "$OUT" "No account has an authorized_keys file yet"
+ssh_new
 mkdir -p "$FIX/root/.ssh"
 printf '%s\n' "$SSH_KEY_LINE" >"$FIX/root/.ssh/authorized_keys"
 run_ssh "4\n2\n1\ny\n0\n"
@@ -5906,12 +5946,31 @@ check "nft list: a set definition is not mistaken for a rule" not_contains "$OUT
 check "nft list: count" contains "$OUT" "6 rule(s), in the order nftables reports them."
 fw_new
 fw_nft_fixture
-printf '%s\n' 'inet|filter|input|10|tcp dport != 22 drop' 'inet|filter|input|11|ip saddr != 192.0.2.0/24 tcp dport 8443 accept' >>"$FW_STATE_DIR/nft.rules"
+printf '%s\n' 'inet|filter|input|10|tcp dport != 22 drop' \
+    'inet|filter|input|11|ip saddr != 192.0.2.0/24 tcp dport 8443 accept' \
+    'inet|filter|input|12|tcp dport == 443 accept' \
+    'inet|filter|input|13|tcp dport < 1024 drop' \
+    'inet|filter|input|14|tcp dport > 1024 accept' \
+    'inet|filter|input|15|tcp dport <= 1024 drop' \
+    'inet|filter|input|16|tcp dport >= 1024 accept' \
+    'inet|filter|input|17|ip saddr < 192.0.2.10 tcp dport 9443 accept' >>"$FW_STATE_DIR/nft.rules"
 run_fw "$FWBIN_NFT1" "2\n0\n"
 check "nft list: a negated dport is not a positive cover" contains "$OUT" "$(fw_rowp 10 drop tcp - -)inet filter input: tcp dport != 22 drop"
-check "nft list: a negated source is not recorded as the source" contains "$OUT" "$(fw_rowp 11 accept tcp 8443 -)inet filter input: ip saddr != 192.0.2.0/24 tcp dport 8443 accept"
+check "nft list: a negated source is shown with its operator" contains "$OUT" "$(fw_rowp 11 accept tcp 8443 '!=192.0.2.0/24')inet filter input: ip saddr != 192.0.2.0/24 tcp dport 8443 accept"
+check "nft list: explicit == dport is parsed" contains "$OUT" "$(fw_rowp 12 accept tcp 443 -)inet filter input: tcp dport == 443 accept"
+check "nft list: dport < is not a positive cover" contains "$OUT" "$(fw_rowp 13 drop tcp - -)inet filter input: tcp dport < 1024 drop"
+check "nft list: dport > is not a positive cover" contains "$OUT" "$(fw_rowp 14 accept tcp - -)inet filter input: tcp dport > 1024 accept"
+check "nft list: dport <= is not a positive cover" contains "$OUT" "$(fw_rowp 15 drop tcp - -)inet filter input: tcp dport <= 1024 drop"
+check "nft list: dport >= is not a positive cover" contains "$OUT" "$(fw_rowp 16 accept tcp - -)inet filter input: tcp dport >= 1024 accept"
+check "nft list: relational saddr < is shown with its operator" contains "$OUT" "$(fw_rowp 17 accept tcp 9443 '<192.0.2.10')inet filter input: ip saddr < 192.0.2.10 tcp dport 9443 accept"
 check "nft list: scope note" contains "$OUT" "ID is the nftables rule handle"
 check "nft list is read-only" only_reads
+run_fw "$FWBIN_NFT1" "3\n443\ntcp\ny\n0\n"
+check "nft: == dport is treated as already allowed" contains "$OUT" "Port 443/tcp is already allowed by:"
+run_fw "$FWBIN_NFT1" "3\n8443\ntcp\ny\n0\n"
+check "nft: saddr != accept does not block Allow port" flog_has "nft insert rule inet filter input tcp dport 8443 accept"
+run_fw "$FWBIN_NFT1" "3\n9443\ntcp\ny\n0\n"
+check "nft: saddr < accept does not block Allow port" flog_has "nft insert rule inet filter input tcp dport 9443 accept"
 fw_new
 fw_nft_fixture
 run_fw "$FWBIN_NFT1" "3\n8080\ntcp\ny\n0\n"
@@ -6002,16 +6061,35 @@ check "iptables list: scope note (INPUT chain, IPv4)" contains "$OUT" "INPUT cha
 check "iptables list is read-only" only_reads
 fw_new
 fw_ipt_fixture
-printf '%s\n' '-p tcp -m tcp ! --dport 22 -j DROP' '! -s 198.51.100.0/24 -p tcp -m tcp --dport 8443 -j ACCEPT' >>"$FW_STATE_DIR/ipt.rules"
+printf '%s\n' '-p tcp -m tcp ! --dport 22 -j DROP' \
+    '! -s 198.51.100.0/24 -p tcp -m tcp --dport 8443 -j ACCEPT' \
+    '! -p tcp -j DROP' \
+    '-p tcp -m multiport ! --dports 80,443 -j ACCEPT' \
+    '-s 192.0.2.1 -p tcp -m tcp --dport 22 -m comment --comment "avoid ! -s mistake" -j ACCEPT' >>"$FW_STATE_DIR/ipt.rules"
 run_fw "$FWBIN_IPT1" "2\n0\n"
 check "iptables list: a negated dport is not a positive cover" contains "$OUT" "$(fw_rowp 8 drop tcp - -)-A INPUT -p tcp -m tcp ! --dport 22 -j DROP"
-check "iptables list: a negated source is not recorded as the source" contains "$OUT" "$(fw_rowp 9 accept tcp 8443 -)-A INPUT ! -s 198.51.100.0/24"
+check "iptables list: a negated source is shown with ! prefix" contains "$OUT" "$(fw_rowp 9 accept tcp 8443 '!198.51.100.0/24')-A INPUT ! -s 198.51.100.0/24"
+check "iptables list: negated -p is not recorded as proto" contains "$OUT" "$(fw_rowp 10 drop - - -)-A INPUT ! -p tcp -j DROP"
+check "iptables list: negated --dports is not a positive cover" contains "$OUT" "$(fw_rowp 11 accept tcp - -)-A INPUT -p tcp -m multiport ! --dports 80,443 -j ACCEPT"
+check "iptables list: ! -s inside a comment does not suppress the real -s source" contains "$OUT" "$(fw_rowp 12 accept tcp 22 192.0.2.1)-A INPUT -s 192.0.2.1"
+run_fw "$FWBIN_IPT1" "3\n8443\ntcp\ny\n0\n"
+check "iptables: a negated-source allow does not block Allow port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8443 -j ACCEPT"
+fw_new
+echo DROP >"$FW_STATE_DIR/ipt.policy"
+printf '%s\n' '-p tcp -m multiport ! --dports 8080,8443 -j ACCEPT' >"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
+check "iptables: a negated --dports allow does not block Allow port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
 fw_new
 echo DROP >"$FW_STATE_DIR/ipt.policy"
 printf '%s\n' '-p tcp -m tcp ! --dport 8080 -j DROP' >"$FW_STATE_DIR/ipt.rules"
 run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
-check "iptables: a negated drop does not block adding the port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
 check "iptables: a negated drop is not reported as an existing block" not_contains "$OUT" "already exists"
+fw_new
+echo DROP >"$FW_STATE_DIR/ipt.policy"
+printf '%s\n' '-p tcp -m tcp ! --dport 8080 -j ACCEPT' >"$FW_STATE_DIR/ipt.rules"
+run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"
+check "iptables: a negated accept does not block adding the port" flog_has "iptables -w -I INPUT 1 -p tcp --dport 8080 -j ACCEPT"
+check "iptables: a negated accept is not reported as already allowed" not_contains "$OUT" "already allowed"
 fw_new
 fw_ipt_fixture
 run_fw "$FWBIN_IPT1" "3\n8080\ntcp\ny\n0\n"

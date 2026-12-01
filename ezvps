@@ -5459,18 +5459,20 @@ ssh_current_session_note() {
 # login (PermitRootLogin is not "no"); when the effective config cannot be
 # read, root is not counted, so the lockout warning stays.
 ssh_users_with_keys() {
-    local n _pw uid _gid _g home shell c=0 l root_ok=0
-    if ssh_eff_load && [[ "$(ssh_eff_get permitrootlogin)" != "no" ]]; then
+    local n _pw uid _gid _g home shell c=0 l root_ok=0 prl=""
+    if ssh_eff_load && prl="$(ssh_eff_get permitrootlogin)" && [[ -n "$prl" && "$prl" != "no" ]]; then
         root_ok=1
     fi
     while IFS=: read -r n _pw uid _gid _g home shell; do
         [[ -z "$n" || "$n" == \#* || -z "$home" ]] && continue
         [[ "$uid" == "0" && "$root_ok" == "0" ]] && continue
         usr_login_shell "$shell" || continue
-        [[ -f "$home/.ssh/authorized_keys" ]] || continue
+        [[ -f "$home/.ssh/authorized_keys" && -r "$home/.ssh/authorized_keys" ]] || continue
         while IFS= read -r l || [[ -n "$l" ]]; do
+            l="${l#"${l%%[![:space:]]*}"}"
+            [[ -z "$l" || "$l" == \#* ]] && continue
             case "$l" in
-                "ssh-"* | "ecdsa-"* | "sk-"* | *" ssh-"* | *" ecdsa-"* | *" sk-"*)
+                "ssh-"* | "ecdsa-"* | "sk-"* | *[[:space:]]"ssh-"* | *[[:space:]]"ecdsa-"* | *[[:space:]]"sk-"*)
                     c=$((c + 1))
                     break
                     ;;
@@ -6313,12 +6315,13 @@ fw_firewalld_add() { # fw_firewalld_add <port> <proto>  (zone: FW_ADD_GROUP)
 
 # fw_nft_fields <rule text>: fills FW_P_*
 fw_nft_fields() {
-    local body="$1" toks tok ptxt re_port re_port_eq re_src re_src_eq re_icmp
+    local body="$1" toks tok ptxt op re_port re_port_eq re_src re_src_eq re_src_rel re_icmp
     FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
     re_port='(tcp|udp|sctp|dccp) dport (\{[^}]*\}|[^ ]+)'
     re_port_eq='(tcp|udp|sctp|dccp) dport == (\{[^}]*\}|[^ ]+)'
     re_src='(ip|ip6) saddr (\{[^}]*\}|[^ ]+)'
     re_src_eq='(ip|ip6) saddr == (\{[^}]*\}|[^ ]+)'
+    re_src_rel='(ip|ip6) saddr (!=|<=|>=|<|>) (\{[^}]*\}|[^ ]+)'
     re_icmp='(^| )(icmp|icmpv6) '
     read -ra toks <<<"$body"
     for tok in "${toks[@]}"; do
@@ -6356,10 +6359,16 @@ fw_nft_fields() {
         ptxt="${ptxt#\{}"
         ptxt="${ptxt%\}}"
         FW_P_SRC="${ptxt//[[:space:]]/}"
+    elif [[ "$body" =~ $re_src_rel ]]; then
+        op="${BASH_REMATCH[2]}"
+        ptxt="${BASH_REMATCH[3]}"
+        ptxt="${ptxt#\{}"
+        ptxt="${ptxt%\}}"
+        FW_P_SRC="${op}${ptxt//[[:space:]]/}"
     elif [[ "$body" =~ $re_src ]]; then
         ptxt="${BASH_REMATCH[2]}"
         case "$ptxt" in
-            "!=" | "<" | ">" | "<=" | ">=") ;;
+            "!=" | "<" | ">" | "<=" | ">=") FW_P_SRC="$ptxt" ;;
             *)
                 ptxt="${ptxt#\{}"
                 ptxt="${ptxt%\}}"
@@ -6478,9 +6487,9 @@ fw_iptables_load() {
         return 1
     fi
     FW_RULES_TEXT="$FW_OUT"
-    re_p=' -p ([a-z0-9]+)'
-    re_dport=' --dports? ([0-9:,]+)'
-    re_s=' -s ([^ ]+)'
+    re_p=' (! )?-p ([a-z0-9]+)'
+    re_dport=' (! )?--dports? ([0-9:,]+)'
+    re_s=' (! )?-s ([^ ]+)'
     re_j=' -j ([^ ]+)'
     re_g=' -g ([^ ]+)'
     while IFS= read -r l; do
@@ -6489,15 +6498,25 @@ fw_iptables_load() {
             "-A INPUT "*)
                 n=$((n + 1))
                 FW_P_ACTION="-" FW_P_PROTO="-" FW_P_PORT="-" FW_P_SRC="-" FW_P_COVER=""
-                # Negated matches (! -p, ! --dport, ! -s) are not positive
+                # Negated matches (! -p, ! --dport) are not positive
                 # covers: the rule matches everything EXCEPT the named value.
-                [[ "$l" =~ $re_p && "$l" != *"! -p "* ]] && FW_P_PROTO="${BASH_REMATCH[1]}"
-                if [[ "$l" =~ $re_dport && "$l" != *"! --dport"* ]]; then
-                    FW_P_PORT="${BASH_REMATCH[1]}"
+                # Negated ! -s records !<src> so List rules shows the
+                # restriction and fw_src_open does not treat it as open.
+                if [[ "$l" =~ $re_p && -z "${BASH_REMATCH[1]}" ]]; then
+                    FW_P_PROTO="${BASH_REMATCH[2]}"
+                fi
+                if [[ "$l" =~ $re_dport && -z "${BASH_REMATCH[1]}" ]]; then
+                    FW_P_PORT="${BASH_REMATCH[2]}"
                     FW_P_COVER="${FW_P_PORT}"
                     [[ "$FW_P_PROTO" == tcp || "$FW_P_PROTO" == udp ]] && FW_P_COVER="${FW_P_PORT}/${FW_P_PROTO}"
                 fi
-                [[ "$l" =~ $re_s && "$l" != *"! -s "* ]] && FW_P_SRC="${BASH_REMATCH[1]}"
+                if [[ "$l" =~ $re_s ]]; then
+                    if [[ -n "${BASH_REMATCH[1]}" ]]; then
+                        FW_P_SRC="!${BASH_REMATCH[2]}"
+                    else
+                        FW_P_SRC="${BASH_REMATCH[2]}"
+                    fi
+                fi
                 if [[ "$l" =~ $re_j ]]; then
                     t="${BASH_REMATCH[1]}"
                     case "$t" in ACCEPT | DROP | REJECT | RETURN) FW_P_ACTION="${t,,}" ;; *) FW_P_ACTION="$t" ;; esac
