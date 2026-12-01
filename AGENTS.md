@@ -83,8 +83,8 @@ SPEC.md  README.md  AGENTS.md
   (the pinned acme.sh script), in `lc_fetch_installer` (the pinned Backpack installer and
   the pinned Lazyports release binary and `SHA256SUMS`) and in
   `l2tp_fetch_installer` (the pinned easyl2tp installer); git may touch the network only in `lc_fetch_source` (the
-  pinned ctunnel commit, https only) and in `upd_fetch_latest` (a shallow clone of `main` of the user's own
-  private ezvps repository, https/ssh only, with the user's own authentication). Lint enforces both.
+  pinned ctunnel commit, https only) and in `upd_fetch_latest` (a shallow clone of `main` of the repository
+  recorded in `install.state`, https/ssh only, with the user's own authentication when needed). Lint enforces both.
   Download to a temp file, show URL and hash, verify, ask, then run (Backpack, ctunnel
   and Lazyports show only the pinned tag/release/commit; their URLs and hashes are in
   README and SPEC 6.5-6.7, and a mismatch prints both hashes). Never
@@ -163,8 +163,8 @@ SPEC.md  README.md  AGENTS.md
   system, commands, and a writable backup dir for anything that writes), asks for the exact word `YES` where
   the spec says so (`IFS= read`), backs up **before** it writes, and **verifies the result on the file system**
   (byte compare, modes, `bash -n`, `--version`), never on a copy's success alone. Update fetches only with
-  `git` and the user's own authentication from the address `install.sh` recorded (`install.state`), never an
-  anonymous URL, never `curl`; a refused address is never echoed (it may hold a token). An install whose
+  `git` (with the user's own authentication when needed) from the repository `install.sh` recorded (`install.state`),
+  never `curl`; a refused address is never echoed (it may hold a token). An install whose
   commit is not recorded and verified is **unknown**, never "up to date". Restore never overwrites a
   hand-written nginx site, runs `nginx -t` before any reload and rolls back on a failure. Uninstall removes
   only the script and the `*.state` files.

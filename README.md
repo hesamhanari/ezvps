@@ -480,11 +480,11 @@ the file system and reported from that, not from the copy command's success.
  0) Back
 ```
 
-* The latest version is fetched with **`git` from the private ezvps repository your checkout came from**,
-  using your own authentication (GitHub CLI login, SSH key, or a token typed at git's prompt), the same way you
-  cloned it for `install.sh`. ezvps never uses an anonymous or public URL for it, and no repository address is
-  hardcoded: `install.sh` records the checkout's `origin` (with any user name or token removed), and ezvps
-  asks once if none is recorded.
+* The latest version is fetched with **`git` from the repository recorded in `install.state`**,
+  using your own authentication when needed (GitHub CLI login, SSH key, or a token typed at git's prompt).
+  ezvps never uses `curl` or a hardcoded repository address for it: `install.sh` records the checkout's
+  `origin` (with any user name or token removed) or the git remote for a curl install, and ezvps asks once
+  if none is recorded.
 * **Check for updates** compares the installed version and commit with the latest `main` and reports
   installed versus latest. An install with no recorded version or commit (for example one made before
   `install.sh` recorded it, or whose script was edited since) is reported as **unknown**, never as up to date.

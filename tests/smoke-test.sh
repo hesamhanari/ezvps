@@ -154,6 +154,8 @@ run_ezvps "$EMPTY_BIN" "1\n\n0\n"
 check "says easyl2tp is not installed" contains "$OUT" "easyl2tp is not installed"
 check "shows the pinned source before asking" contains "$OUT" "Source: https://github.com/hesamhanari/easyl2tp (pinned commit"
 check "no long instructions any more" not_contains "$OUT" "git clone"
+check "declining never invokes ensure_curl" not_contains "$OUT" "curl is not installed"
+check "declining never reaches missing apt-get in ensure_curl" not_contains "$OUT" "apt-get not found"
 check "declining runs no installer" not_contains "$OUT" "Running the easyl2tp installer"
 check "does not claim to have launched ezl2tp" not_contains "$OUT" "Launching ezl2tp"
 check "menu is shown again after declining" at_least_menus "$OUT" 2
@@ -195,6 +197,14 @@ export FAKE_L2TP_BIN="$L2TP_BIN" FAKE_L2TP_INSTALLER="$WORK/fake-easyl2tp-instal
 
 : >"$FAKE_LOG"
 export FAKE_SHA="$L2TP_PINNED_SHA" FAKE_DOWNLOAD_FAIL=0 FAKE_INSTALLER_FAIL=0
+run_ezvps "$L2TP_BIN" "1\n\n0\n"
+check "decline (with curl present): curl was never called" test ! -s "$FAKE_LOG"
+check "decline (with curl present): installer never ran" not_contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
+check "decline (with curl present): ezl2tp not created" test ! -e "$L2TP_BIN/ezl2tp"
+check "decline (with curl present): exits 0" equals "$RC" 0
+
+: >"$FAKE_LOG"
+export FAKE_SHA="$L2TP_PINNED_SHA" FAKE_DOWNLOAD_FAIL=0 FAKE_INSTALLER_FAIL=0
 run_ezvps "$L2TP_BIN" "1\ny\n\n0\n"
 check "install: the installer ran" contains "$OUT" "FAKE-EASYL2TP-INSTALLER-RAN"
 check "install: ezl2tp launches right after" contains "$OUT" "FAKE-EZL2TP-RAN"
@@ -223,6 +233,7 @@ printf '#!/bin/sh\nif then\n' >"$WORK/fake-easyl2tp-bad.sh"
 export FAKE_INSTALLER_FAIL=0 FAKE_L2TP_INSTALLER="$WORK/fake-easyl2tp-bad.sh"
 run_ezvps "$L2TP_BIN" "1\ny\n0\n"
 check "install (installer syntax error): refused before running" contains "$OUT" "Downloaded installer fails the syntax check"
+check "install (installer syntax error): installer never ran" not_contains "$OUT" "Running the easyl2tp installer"
 check "install (installer syntax error): ezl2tp not launched" not_contains "$OUT" "FAKE-EZL2TP-RAN"
 
 printf '#!/bin/sh\necho "FAKE-EASYL2TP-INSTALLER-RAN"\nexit 0\n' >"$WORK/fake-easyl2tp-nobin.sh"
