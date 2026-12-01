@@ -47,27 +47,35 @@ launches nothing, and returns to the menu.
 
 ## Install
 
-```bash
-git clone <repo-url> ezvps
-cd ezvps
-sudo bash install.sh
-```
-
-`install.sh` refuses any system that is not in the supported list above, then
-copies the script to `/usr/local/bin/ezvps`. It is safe to
-re-run: an identical install is left alone, a changed one is backed up to
-`/var/backups/ezvps/` before being replaced. An existing ezl2tp install is
-never touched. It also records what it installed (version, commit, the
-repository the checkout came from, a checksum) in `/var/lib/ezvps/install.state`,
-so Check For Updates can tell whether you are current.
-
-## Use
+One line, as root:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/hesamhanari/ezvps/main/install.sh)
 ```
 
-The installer downloads the `ezvps` script from this repo, verifies it, and installs it; or clone the repo and run `install.sh` locally.
+The installer downloads the `ezvps` script from this repo, verifies it
+(`bash -n` plus the version string, read as text — the download is never
+executed or piped into a shell) and installs it to `/usr/local/bin/ezvps`.
+On a first install it also installs the programs ezvps needs (`git`, `curl`,
+`diffutils`) without asking; ones already present are skipped.
+
+Or from a clone:
+
+```bash
+git clone https://github.com/hesamhanari/ezvps.git ezvps
+cd ezvps
+sudo bash install.sh
+```
+
+Either way, `install.sh` refuses any system that is not in the supported list
+above. It is safe to re-run: an identical install is left alone, a changed one
+is backed up to `/var/backups/ezvps/` before being replaced. An existing
+ezl2tp install is never touched. It also records what it installed (version,
+commit, the repository it came from, a checksum) in
+`/var/lib/ezvps/install.state`, so Check For Updates can tell whether you are
+current.
+
+## Use
 
 ```bash
 sudo ezvps            # interactive menu
