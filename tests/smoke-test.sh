@@ -2136,6 +2136,15 @@ ngx_up
 printf '%s\n' "events {" "}" >"$EZVPS_NGINX_DIR/nginx.conf"
 run_ezvps "$NGX_BOX_INST" "${N}5\nh.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
 check "map without an http block: explained, nothing guessed" contains "$OUT" "Found no http block"
+new_ngx mode_keep
+ngx_up
+mk_nginx_conf 0 0
+chmod 640 "$EZVPS_NGINX_DIR/nginx.conf"
+run_ezvps "$NGX_BOX_INST" "${N}5\nmode.example.com\n127.0.0.1:3000\n\n0\n\n0\n"
+check "include + map add: nginx.conf mode 640 is preserved" equals "$(stat -c %a "$EZVPS_NGINX_DIR/nginx.conf")" 640
+check "include + map add: include was added inside http" include_in_http "$EZVPS_NGINX_DIR/nginx.conf"
+check "include + map add: map was added once" equals "$(cnt "$EZVPS_NGINX_DIR/nginx.conf" 'map $http_upgrade $connection_upgrade')" 1
+check "include + map add: no .nginx.conf.ezvps-* temp file remains" test -z "$(find "$EZVPS_NGINX_DIR" -maxdepth 1 -name '.nginx.conf.ezvps-*')"
 
 echo "-- List sites shows the proxy_pass upstream of every file"
 new_ngx lsp
@@ -4178,6 +4187,13 @@ exit "${FAKE_PASSWD_RC:-0}"
 EOF
 mkstub "$SSH_STUBS/chown" <<'EOF'
 echo "chown $*" >>"$FAKE_LOG"
+if [[ -n "${FAKE_CHOWN_FAIL_NTH:-}" ]]; then
+    n=0
+    [[ -f "$FAKE_LOG.chown_n" ]] && read -r n <"$FAKE_LOG.chown_n"
+    n=$((n + 1))
+    echo "$n" >"$FAKE_LOG.chown_n"
+    ((n == FAKE_CHOWN_FAIL_NTH)) && exit 1
+fi
 exit "${FAKE_CHOWN_RC:-0}"
 EOF
 mkstub "$SSH_STUBS/apt-get" <<'EOF'
@@ -4336,7 +4352,7 @@ GROUP
     export EZVPS_BACKUP_DIR="$FIX/backup" EZVPS_SSH_WAIT_SECONDS=0
     : >"$FAKE_LOG"
     unset SUDO_USER SUDO_UID SSH_CONNECTION FAKE_USERADD_FAIL FAKE_USERMOD_FAIL FAKE_USERMOD_NOOP FAKE_USERDEL_FAIL \
-        FAKE_PASSWD_RC FAKE_CHOWN_RC FAKE_SSHD_FAIL_AFTER_MANAGED FAKE_RESTART_FAIL FAKE_RESTART_FAIL_ONCE FAKE_NO_REBIND \
+        FAKE_PASSWD_RC FAKE_CHOWN_RC FAKE_CHOWN_FAIL_NTH FAKE_SSHD_FAIL_AFTER_MANAGED FAKE_RESTART_FAIL FAKE_RESTART_FAIL_ONCE FAKE_NO_REBIND \
         FAKE_SOCKET FAKE_SSH_DOWN
 }
 ssh_write_config() { # a Debian-style sshd_config with a cloud-init style drop-in that sets PasswordAuthentication
@@ -4960,12 +4976,18 @@ ssh_new
 FAKE_CHOWN_RC=1 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: a failing chown is reported, not hidden" contains "$OUT" "Could not set up"
 check "key: a failing chown does not claim success" not_contains "$OUT" "Key added for"
+check "key: a failing pre-mv chown removes newly created .ssh" test ! -e "$FIX/home/testuser/.ssh"
 ssh_new
 mkdir -p "$FIX/home/testuser/.ssh"
 printf '# old keys\n' >"$FIX/home/testuser/.ssh/authorized_keys"
-FAKE_CHOWN_RC=1 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
-check "key: a failing chown restores the previous authorized_keys" equals "$(<"$FIX/home/testuser/.ssh/authorized_keys")" "# old keys"
-check "key: a failing chown leaves no temp file behind" test -z "$(find "$FIX/home/testuser/.ssh" -name '.ezvps-ak.*')"
+orig_ak_inode="$(stat -c %i "$FIX/home/testuser/.ssh/authorized_keys")"
+FAKE_CHOWN_FAIL_NTH=2 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
+check "key: a failing second chown keeps the previous authorized_keys" equals "$(<"$FIX/home/testuser/.ssh/authorized_keys")" "# old keys"
+check "key: a failing second chown never ran mv (inode unchanged)" equals "$(stat -c %i "$FIX/home/testuser/.ssh/authorized_keys")" "$orig_ak_inode"
+check "key: a failing second chown leaves no temp file behind" test -z "$(find "$FIX/home/testuser/.ssh" -name '.ezvps-ak.*')"
+ssh_new
+FAKE_CHOWN_FAIL_NTH=2 run_ssh "5\ntestuser\n${SSH_KEY_LINE}\ny\n0\n"
+check "key: a failing second chown with new .ssh leaves no .ssh or authorized_keys" test ! -e "$FIX/home/testuser/.ssh"
 ssh_new
 run_ssh "5\nroot\n${SSH_KEY_LINE}\ny\n0\n"
 check "key: root can receive a key (its own home directory)" test -s "$FIX/root/.ssh/authorized_keys"
@@ -6837,6 +6859,26 @@ ln -s "$D/elsewhere" "$D/certs/example.com"
 run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
 check "restore: a symlinked live certificate directory is refused" contains "$OUT" "is a symbolic link; certificates will not be restored"
 check "restore: nothing was written through the certificate symlink" test ! -e "$D/elsewhere/privkey.pem"
+check "restore: symlinked certificate directory rolls back cleanly" contains "$OUT" "Rolled back: certificates and sites are as they were"
+bk_restore_setup
+mkdir -p "$D/elsewhere-keydir"
+rm -f "$D/certs/example.com/privkey.pem"
+ln -s "$D/elsewhere-keydir" "$D/certs/example.com/privkey.pem"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live privkey.pem (even to a directory) is refused" contains "$OUT" "Could not restore ${D}/certs/example.com/privkey.pem."
+check "restore: nothing was written into the privkey symlink target dir" equals "$(ls -A "$D/elsewhere-keydir")" ""
+check "restore: symlinked privkey failure rolls back cleanly" contains "$OUT" "Rolled back: certificates and sites are as they were"
+bk_restore_setup
+mkdir -p "$D/elsewhere-confd"
+rm -rf "$D/nginx/conf.d"
+ln -s "$D/elsewhere-confd" "$D/nginx/conf.d"
+before_certs="$(bk_snap "$D/certs")"
+before_bin="$(bk_snap "$D/bin")"
+before_state="$(bk_snap "$D/state")"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live conf.d directory is refused" contains "$OUT" "is a symbolic link; nginx sites will not be restored"
+check "restore: nothing was written through the conf.d symlink" test ! -e "$D/elsewhere-confd/example.com.conf"
+check "restore: symlinked conf.d rolls back certs and leaves script and state untouched" bash -c '[[ "$1" == "$2" && "$3" == "$4" && "$5" == "$6" ]]' _ "$(bk_snap "$D/certs")" "$before_certs" "$(bk_snap "$D/bin")" "$before_bin" "$(bk_snap "$D/state")" "$before_state"
 bk_restore_setup
 mkdir -p "$D/elsewhere-state"
 rm -rf "$D/state"
@@ -6844,6 +6886,20 @@ ln -s "$D/elsewhere-state" "$D/state"
 run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
 check "restore: a symlinked live state directory is refused" contains "$OUT" "is a symbolic link; state files will not be restored"
 check "restore: nothing was written through the state symlink" test ! -e "$D/elsewhere-state/3x-ui.state"
+bk_restore_setup
+mkdir -p "$D/elsewhere-statefile"
+rm -f "$D/state/3x-ui.state"
+ln -s "$D/elsewhere-statefile" "$D/state/3x-ui.state"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live state file target is refused" contains "$OUT" "Could not restore ${D}/state/3x-ui.state."
+check "restore: nothing was written into the state file symlink target dir" equals "$(ls -A "$D/elsewhere-statefile")" ""
+bk_restore_setup
+mkdir -p "$D/elsewhere-bindir"
+rm -f "$D/bin/ezvps"
+ln -s "$D/elsewhere-bindir" "$D/bin/ezvps"
+run_bk "$BKBIN" "3\n1\nYES\n0\n" backup
+check "restore: a symlinked live ezvps script target is refused" contains "$OUT" "The restored ezvps script did not verify"
+check "restore: nothing was written into the ezvps symlink target dir" equals "$(ls -A "$D/elsewhere-bindir")" ""
 
 # --- check for updates -----------------------------------------------------------------------------
 echo "-- Check for updates"

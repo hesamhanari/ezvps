@@ -2773,7 +2773,10 @@ ngx_strip_line() {
 ngx_scan_conf() {
     local line code trimmed depth=0 http_in=0 pre o c
     NGX_HAS_HTTP=0 NGX_HAS_INCLUDE=0 NGX_INSERTED=0
-    [[ -n "${2:-}" ]] && : >"$2"
+    [[ -r "$1" ]] || return 1
+    if [[ -n "${2:-}" ]]; then
+        : >"$2" || return 1
+    fi
     while IFS= read -r line || [[ -n "$line" ]]; do
         code="$(ngx_strip_line "$line")"
         trimmed="${code#"${code%%[![:space:]]*}"}"
@@ -2788,22 +2791,24 @@ ngx_scan_conf() {
                 NGX_HAS_INCLUDE=1
             elif [[ "$trimmed" == "}" && -n "${2:-}" && $NGX_INSERTED -eq 0 ]]; then
                 printf '%s\n' "    # added by ezvps: per-domain sites live in conf.d" \
-                    "    include ${NGX_CONFD}/*.conf;" >>"$2"
+                    "    include ${NGX_CONFD}/*.conf;" >>"$2" || return 1
                 NGX_INSERTED=1
             fi
         fi
-        [[ -n "${2:-}" ]] && printf '%s\n' "$line" >>"$2"
+        if [[ -n "${2:-}" ]]; then
+            printf '%s\n' "$line" >>"$2" || return 1
+        fi
         o="${code//[^\{]/}"
         c="${code//[^\}]/}"
         depth=$((depth + ${#o} - ${#c}))
-        ((depth < http_in)) && http_in=0
-    done <"$1"
+        if ((depth < http_in)); then http_in=0; fi
+    done <"$1" || return 1
     return 0
 }
 
 ngx_has_confd_include() {
     [[ -r "$NGX_CONF" ]] || return 1
-    ngx_scan_conf "$NGX_CONF"
+    ngx_scan_conf "$NGX_CONF" || return 1
     ((NGX_HAS_INCLUDE == 1))
 }
 
@@ -2830,10 +2835,15 @@ ngx_ensure_confd_include() {
     # Seed the temp file with the live config so the atomic mv below keeps
     # its mode and owner; the scan truncates and rewrites the content.
     if ! cp -p "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
         err "Could not create a temporary copy of ${NGX_CONF}. Nothing was changed."
         return 1
     fi
-    ngx_scan_conf "$NGX_CONF" "$tmp"
+    if ! ngx_scan_conf "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not write a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
     if ((NGX_INSERTED == 0)); then
         rm -f "$tmp"
         if ((NGX_HAS_HTTP == 0)); then
@@ -2846,7 +2856,6 @@ ngx_ensure_confd_include() {
     fi
     if ! mv -f "$tmp" "$NGX_CONF"; then
         rm -f "$tmp"
-        cp -a "$bk" "$NGX_CONF" 2>/dev/null
         err "Could not write ${NGX_CONF}; the original was kept (backup: ${bk})."
         return 1
     fi
@@ -2901,7 +2910,8 @@ ngx_has_upgrade_map() {
 ngx_scan_map() {
     local line code trimmed depth=0 http_in=0 pre o c
     NGX_HAS_HTTP=0 NGX_INSERTED=0
-    : >"$2"
+    [[ -r "$1" ]] || return 1
+    : >"$2" || return 1
     while IFS= read -r line || [[ -n "$line" ]]; do
         code="$(ngx_strip_line "$line")"
         trimmed="${code#"${code%%[![:space:]]*}"}"
@@ -2919,16 +2929,16 @@ ngx_scan_map() {
                     '    map $http_upgrade $connection_upgrade {' \
                     "        default upgrade;" \
                     "        ''      close;" \
-                    "    }" >>"$2"
+                    "    }" >>"$2" || return 1
                 NGX_INSERTED=1
             fi
         fi
-        printf '%s\n' "$line" >>"$2"
+        printf '%s\n' "$line" >>"$2" || return 1
         o="${code//[^\{]/}"
         c="${code//[^\}]/}"
         depth=$((depth + ${#o} - ${#c}))
-        ((depth < http_in)) && http_in=0
-    done <"$1"
+        if ((depth < http_in)); then http_in=0; fi
+    done <"$1" || return 1
     return 0
 }
 
@@ -2954,10 +2964,15 @@ ngx_ensure_upgrade_map() {
     # Seed the temp file with the live config so the atomic mv below keeps
     # its mode and owner; the scan truncates and rewrites the content.
     if ! cp -p "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
         err "Could not create a temporary copy of ${NGX_CONF}. Nothing was changed."
         return 1
     fi
-    ngx_scan_map "$NGX_CONF" "$tmp"
+    if ! ngx_scan_map "$NGX_CONF" "$tmp"; then
+        rm -f "$tmp"
+        err "Could not write a temporary copy of ${NGX_CONF}. Nothing was changed."
+        return 1
+    fi
     if ((NGX_INSERTED == 0)); then
         rm -f "$tmp"
         if ((NGX_HAS_HTTP == 0)); then
@@ -2971,7 +2986,6 @@ ngx_ensure_upgrade_map() {
     fi
     if ! mv -f "$tmp" "$NGX_CONF"; then
         rm -f "$tmp"
-        cp -a "$bk" "$NGX_CONF" 2>/dev/null
         err "Could not write ${NGX_CONF}; the original was kept (backup: ${bk})."
         return 1
     fi
@@ -5757,6 +5771,16 @@ ssh_add_key() {
         info "Nothing was changed."
         return 0
     fi
+    # The key prompt above gave a window to swap .ssh or authorized_keys for a
+    # symlink; check again before reading authorized_keys.
+    if [[ -L "$sshdir" || -L "$ak" ]]; then
+        err "${sshdir} or its authorized_keys is a symbolic link; ezvps will not follow it. Nothing was changed."
+        return 0
+    fi
+    if [[ -e "$sshdir" && ! -d "$sshdir" ]] || [[ -e "$ak" && ! -f "$ak" ]]; then
+        err "${sshdir} or ${ak} is not a regular directory/file. Nothing was changed."
+        return 0
+    fi
     [[ -f "$ak" ]] && existing=1
     if ((existing)) && ssh_key_present "$ak" "$SSH_KEY_TYPE" "$SSH_KEY_BLOB"; then
         info "This key is already in ${ak}. Nothing to do."
@@ -5795,6 +5819,7 @@ ssh_add_key() {
         bk="$BACKUP_FILE_PATH"
     fi
     tmp="$(mktemp "${sshdir}/.ezvps-ak.XXXXXX")" || {
+        ((made_dir)) && rmdir "$sshdir" 2>/dev/null
         err "Cannot create a temporary file in ${sshdir}. Nothing was changed."
         return 0
     }
@@ -5806,15 +5831,11 @@ ssh_add_key() {
         fi
         printf '%s\n' "$key"
     } >"$tmp"
-    # Own the temp file before the rename, so authorized_keys never exists
-    # with the wrong owner; restore the previous file on any failure.
-    if ! { chmod 600 "$tmp" && chown "${USR_UID}:${USR_GID}" "$tmp" && mv -f "$tmp" "$ak" && chmod 700 "$sshdir" && chown "${USR_UID}:${USR_GID}" "$sshdir"; }; then
+    # Own the temp file and .ssh before the rename, so mv -f is the single
+    # commit step and authorized_keys is never left with the wrong owner.
+    if ! { chmod 600 "$tmp" && chown "${USR_UID}:${USR_GID}" "$tmp" && chmod 700 "$sshdir" && chown "${USR_UID}:${USR_GID}" "$sshdir" && mv -f "$tmp" "$ak"; }; then
         rm -f "$tmp"
-        if ((existing)) && [[ -n "${bk:-}" ]]; then
-            cp -a "$bk" "$ak" 2>/dev/null
-        elif ((existing == 0)); then
-            rm -f "$ak"
-        fi
+        ((made_dir)) && rmdir "$sshdir" 2>/dev/null
         err "Could not set up ${ak} with the right owner and permissions. Check it by hand; sshd ignores keys files with wrong ownership."
         return 0
     fi
@@ -7156,7 +7177,8 @@ ezb_same_tree() {
 # owner kept. A target that did not exist is remembered in EZB_NEW for a rollback.
 ezb_put_file() {
     local tmp
-    [[ -e "$2" || -L "$2" ]] || EZB_NEW+=("$2")
+    [[ -L "$2" ]] && return 1
+    [[ -e "$2" ]] || EZB_NEW+=("$2")
     tmp="$(mktemp "${2%/*}/.ezb.XXXXXX")" || return 1
     if cp -p -- "$1" "$tmp" && mv -f -- "$tmp" "$2"; then
         return 0
@@ -7178,7 +7200,7 @@ ezb_site_managed() {
 ezb_find_sites() { # fills EZB_SITES with the paths of the ezvps-made sites in conf.d
     local f
     EZB_SITES=()
-    [[ -d "$NGX_CONFD" ]] || return 0
+    [[ -d "$NGX_CONFD" && ! -L "$NGX_CONFD" ]] || return 0
     for f in "$NGX_CONFD"/*.conf; do
         [[ -e "$f" || -L "$f" ]] || continue
         ezb_site_managed "$f" && EZB_SITES+=("$f")
@@ -7275,7 +7297,7 @@ ezb_fill() {
         cmp -s -- "$EZB_BIN" "$d/bin/ezvps" || return 1
         EZB_C_SCRIPT=1
     fi
-    if [[ -d "$EZB_STATE_DIR" ]]; then
+    if [[ -d "$EZB_STATE_DIR" && ! -L "$EZB_STATE_DIR" ]]; then
         EZB_C_STATE="$(ezb_count_files "$EZB_STATE_DIR")"
         if ((EZB_C_STATE > 0)); then
             mkdir -m 700 -- "$d/state" && cp -a -- "$EZB_STATE_DIR/." "$d/state/" && chmod 700 -- "$d/state" || return 1
@@ -7471,13 +7493,13 @@ ezb_list_cmd() {
 ezb_validate_backup() {
     local d="$1" e name f bad=0 out
     EZB_V_SCRIPT=0 EZB_V_STATE=() EZB_V_SITES=() EZB_V_CERTS=()
+    if [[ ! -f "$d/MANIFEST" || -L "$d/MANIFEST" ]]; then
+        err "Unexpected entry MANIFEST in this backup."
+        return 1
+    fi
     if [[ "$(ezb_manifest_get "$d" format)" != "1" ]]; then
         err "${d}: unknown backup format."
         return 1
-    fi
-    if [[ ! -f "$d/MANIFEST" || -L "$d/MANIFEST" ]]; then
-        err "Unexpected entry MANIFEST in this backup."
-        bad=1
     fi
     # Nothing but the five known entries may sit at the top level.
     for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
@@ -7608,7 +7630,7 @@ ezb_apply_certs() {
         chmod 700 -- "$CERT_DIR" || return 1
     fi
     for dom in "$src"/*; do
-        [[ -d "$dom" ]] || continue
+        [[ -d "$dom" && ! -L "$dom" ]] || continue
         dest="$CERT_DIR/${dom##*/}"
         if [[ -L "$dest" ]]; then
             err "${dest} is a symbolic link; certificates will not be restored into it."
@@ -7620,7 +7642,7 @@ ezb_apply_certs() {
             EZB_NEW+=("$dest")
         fi
         for f in "$dom"/*; do
-            [[ -f "$f" ]] || continue
+            [[ -f "$f" && ! -L "$f" ]] || continue
             if ezb_put_file "$f" "$dest/${f##*/}"; then
                 [[ "${f##*/}" == "privkey.pem" ]] && chmod 600 -- "$dest/${f##*/}"
                 EZB_A_CERT_FILES=$((EZB_A_CERT_FILES + 1))
@@ -7640,6 +7662,11 @@ ezb_apply_sites() {
     local src="$1/nginx-sites" name rc=0
     shift
     EZB_A_SITES=() EZB_A_SKIPPED=()
+    (($# == 0)) && return 0
+    if [[ -L "$NGX_CONFD" ]]; then
+        err "${NGX_CONFD} is a symbolic link; nginx sites will not be restored into it."
+        return 1
+    fi
     for name in "$@"; do
         if [[ -e "$NGX_CONFD/$name" || -L "$NGX_CONFD/$name" ]] && ! ezb_site_managed "$NGX_CONFD/$name"; then
             warn "${NGX_CONFD}/${name} exists and was not made by ezvps; it is not overwritten."
@@ -7759,7 +7786,10 @@ ezb_restore_cmd() {
     # Sites need nginx: its config dir and the nginx command (for the config test).
     nsites=${#EZB_V_SITES[@]}
     if ((nsites > 0)); then
-        if [[ -d "$NGX_CONFD" ]] && have_cmd nginx; then
+        if [[ -L "$NGX_CONFD" ]]; then
+            err "${NGX_CONFD} is a symbolic link; nginx sites will not be restored into it."
+            step1_ok=0
+        elif [[ -d "$NGX_CONFD" ]] && have_cmd nginx; then
             do_sites=1
         else
             warn "nginx (or ${NGX_CONFD}) is not present, so the nginx sites in this backup are NOT restored."
@@ -8037,6 +8067,7 @@ upd_verify_script() {
 # ezb_install_script <src>: temp file next to the target, mode 755, atomic mv.
 ezb_install_script() {
     local tmp dir="${EZB_BIN%/*}"
+    [[ -L "$EZB_BIN" ]] && return 1
     mkdir -p -- "$dir" || return 1
     tmp="$(mktemp "${dir}/.ezvps.XXXXXX")" || return 1
     if cp -- "$1" "$tmp" && chmod 0755 -- "$tmp" && mv -f -- "$tmp" "$EZB_BIN"; then

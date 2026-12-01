@@ -1724,14 +1724,17 @@ entries are counted, not listed. Backups that other modules make in the same dir
 4. **The current state is backed up first** (a full backup, reason `pre-restore`); if that fails, nothing
    is restored.
 5. Step 1, certificates then nginx sites: written atomically (temp file in the same directory + `mv`),
-   modes kept (directories 700, `privkey.pem` 600). A hand-written file or a symlink with the same site name
-   is **never overwritten** (named in the report). Sites are restored only when nginx and its `conf.d`
+   modes kept (directories 700, `privkey.pem` 600). Symlinked live directories (`/etc/ssl/ezvps`, a
+   certificate domain directory, `/etc/nginx/conf.d`) and symlinked live target files are **refused**
+   and never written through; a hand-written file or a symlink with the same site name is **never
+   overwritten** (named in the report). Sites are restored only when nginx and its non-symlink `conf.d`
    exist. They are verified byte for byte, and **`nginx -t` must pass**; only then is nginx reloaded (and
-   only if it is running). **A failing config test, or a copy that does not verify, rolls back everything
-   step 1 wrote**: files it created are removed, files it replaced are put back from the pre-restore
-   backup, the rollback is verified, `nginx -t` is run again, nginx is not reloaded, and the script and state
-   files have not been touched yet.
-6. Step 2, state files, then the ezvps script (atomic, mode 755): each is verified byte for byte, the
+   only if it is running). **A failing config test, a copy that does not verify, or a refused live
+   symlink rolls back everything step 1 wrote**: files it created are removed, files it replaced are put
+   back from the pre-restore backup, the rollback is verified, `nginx -t` is run again, nginx is not
+   reloaded, and the script and state files have not been touched yet.
+6. Step 2, state files, then the ezvps script (atomic, mode 755): symlinked live state directories,
+   state files and `/usr/local/bin/ezvps` are refused; each restored file is verified byte for byte, the
    script also by `bash -n` and `--version`. A script that does not verify is replaced by the pre-restore
    copy again.
 7. The report says what was restored (each line backed by the verification above), what was skipped and why,
